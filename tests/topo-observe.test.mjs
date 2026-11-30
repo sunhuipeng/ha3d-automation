@@ -122,7 +122,7 @@ test('端到端：正式实例读实体 / 写实体 / 写上下文都被观测',
     await ctx.ha.state('sensor.live');
     ctx.actions({ turnOn: () => ctx.ha.callService('switch','turn_on',{entity_id:'switch.live'}) });
     await ctx.global.get('home.readSeen');
-    const offWatch = ctx.global.watch('home.watchSeen', () => {});
+    const offWatch = ctx.global.watch('home.watchSeen', () => {}, null);
     offWatch();
     await ctx.global.set('home.live', { on: true });
     await ctx.write('turnOn', '开灯', 'n1');

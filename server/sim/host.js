@@ -9,6 +9,10 @@
  * 安全边界（§9）：simulate 不持有 connector，callService 只落到虚拟实体表并记写意图，
  * 结构上没有真实 HA 引用可下发；callScript 与影子一致返回 mock 回执。 */
 function createSimHost(world) {
+  /* 启动基线标记：仿真里脚本自己写的 global key 首次写入视作基线（镜像正式执行器
+   * entry.baselineKeys 语义），即使值未变也带 baseline=true 让消费者作废兜底态。
+   * 仿真 contextSet 本来就每次 dispatch change（无同值过滤），这里只补 info 标记。 */
+  const simBaselineKeys = new Set();
   function filterEntities(filter) {
     const q = String(filter == null ? '' : filter).trim().toLowerCase();
     const out = [];
@@ -44,11 +48,12 @@ function createSimHost(world) {
          * 写者健康读虚拟任务表） */
         if (d.withMeta && scope === 'global') {
           const has = Object.prototype.hasOwnProperty.call(bucket, d.key);
-          const v = has ? bucket[d.key] : d.default;
+          const raw = has ? bucket[d.key] : d.default;
           const w = (world.writers && world.writers.get(d.key)) || null;
           let ws = null;
           if (w) { const t = world.tasks.get(w); ws = t && t.state ? t.state : 'stopped'; }
-          return { v, w, ws };
+          /* empty 标记镜像真实执行器（IPC JSON 会剥掉 v:undefined，runner 靠它区分桶无值） */
+          return { v: raw === undefined ? null : raw, w, ws, empty: raw === undefined };
         }
         return Object.prototype.hasOwnProperty.call(bucket, d.key) ? bucket[d.key] : d.default;
       }
@@ -62,7 +67,10 @@ function createSimHost(world) {
           if (!world.writers) world.writers = new Map();
           world.writers.set(d.key, world.scriptId);
           world.recordWrite({ kind: 'context', op: 'contextSet', desc: `${scope}.${d.key}`, args: [d.key, d.value] });
-          world.dispatch({ type: 'contextChange', scope: 'global', key: d.key, value: d.value, prev, writerSid: world.scriptId, namespace: 'simulation' });
+          const bKey = world.scriptId + '\u0000' + d.key;
+          const baseline = !simBaselineKeys.has(bKey);
+          simBaselineKeys.add(bKey);
+          world.dispatch({ type: 'contextChange', scope: 'global', key: d.key, value: d.value, prev, writerSid: world.scriptId, namespace: 'simulation', baseline });
         } else {
           world.recordWrite({ kind: 'context', op: 'contextSet', desc: `${scope}.${d.key}`, args: [d.key, d.value] });
         }

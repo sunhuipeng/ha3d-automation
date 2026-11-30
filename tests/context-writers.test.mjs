@@ -65,3 +65,20 @@ test('snapshot 附带 writers 映射（可观测）', async () => {
   assert.equal(snap.global['home.highPower'], true, '值仍是裸值（前面用例最后写的是 true）');
   assert.equal(snap.writers['k.one'], 'writer-a');
 });
+
+test('启动基线 force：同值 set 也发 change 且带 baseline 标记（普通同值不发）', async () => {
+  const seen = [];
+  const off = context.onChange((evt) => {
+    if (evt.key === 'k.baseline') seen.push({ value: evt.value, prev: evt.prev, baseline: evt.baseline });
+  });
+  try {
+    await context.set('global', 'writer-b', 'k.baseline', 1, false);       // 首次：发（baseline 未传，false）
+    await context.set('global', 'writer-b', 'k.baseline', 1, false);       // 同值普通：不发
+    assert.equal(seen.length, 1, '同值普通 set 不刷屏');
+    await context.set('global', 'writer-b', 'k.baseline', 1, false, true); // 启动基线 force：同值也发
+    assert.equal(seen.length, 2, 'force 同值必须再发一次');
+    assert.equal(seen[1].baseline, true, '基线事件带 baseline=true');
+    assert.equal(seen[1].value, 1);
+    assert.equal(seen[1].prev, 1, 'prev 为存量真值');
+  } finally { off(); }
+});

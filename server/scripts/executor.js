@@ -76,6 +76,7 @@ function onContextChange(evt) {
         entry.child.send({
           type: 'contextChange', scope: 'global', key: evt.key,
           value: evt.value, prev: evt.prev, writerSid: evt.writerSid, namespace: evt.namespace,
+          baseline: !!evt.baseline,
         });
       } catch (e) {}
     }
@@ -629,12 +630,25 @@ async function handleRequest(entry, msg, connector) {
       if (data.withMeta && readScope === 'global') {
         const w = context.writerOf(data.key, false);
         const ws = w ? taskStateFor(w).state : null;
-        return reply(true, { v: value, w, ws });
+        /* empty：IPC JSON 序列化会剥掉 v:undefined 的键，runner 端无法区分「桶无值」与
+         * 「宿主回执损坏」，显式标记兜住（桶无值 → 不回放 + 写者缓存照常建立） */
+        return reply(true, { v: value === undefined ? null : value, w, ws, empty: value === undefined });
       }
       return reply(true, value);
     }
     if (action === 'contextSet') {
-      await context.set(data.scope, entry.sid, data.key, data.value, entry.dryRun);
+      /* 启动基线强制通知：正式实例对每个 global key 的首次写入传 force=true——
+       * 即便值与存量相同也 emit change，让兜底中的消费者收到真值信号作废兜底。
+       * 影子实例写 shadow 桶，不触发正式订阅者，无需 force。 */
+      let force = false;
+      if (data.scope === 'global' && !entry.dryRun) {
+        if (!entry.baselineKeys) entry.baselineKeys = new Set();
+        if (!entry.baselineKeys.has(data.key)) {
+          entry.baselineKeys.add(data.key);
+          force = true;
+        }
+      }
+      await context.set(data.scope, entry.sid, data.key, data.value, entry.dryRun, force);
       observeEntry(entry, 'context', data.scope, data.key); // 运行时拓扑：真实写入的上下文
       emitLog(entry, 'info', `[上下文] ${data.scope}.${data.key} 已写入${entry.dryRun ? '（影子命名空间）' : ''}`);
       return reply(true, { ok: true, scope: data.scope, key: data.key });

@@ -66,7 +66,7 @@ test('dispatchState：stop 后到达的实体状态不再触发 ctx.watch 回调
 
 test('dispatchGlobalChange：stop 后到达的值事件不再触发 global.watch 回调', async () => {
   const { text } = await runWithHost(`
-    ctx.global.watch('home.k', (v) => ctx.log('info', 'CB:' + v));
+    ctx.global.watch('home.k', (v) => ctx.log('info', 'CB:' + v), null);
     await ctx.keepAlive();
   `, { inject: { type: 'contextChange', scope: 'global', key: 'home.k', value: true, prev: false }, stopBefore: true, stopAt: 40, injectAt: 120 });
   assert.doesNotMatch(text, /CB:/, 'stopped 后 global 值事件不得触发回调');
@@ -74,7 +74,7 @@ test('dispatchGlobalChange：stop 后到达的值事件不再触发 global.watch
 
 test('dispatchWriterState：stop 后到达的写者状态不再触发 global.watch 回调', async () => {
   const { text } = await runWithHost(`
-    ctx.global.watch('home.k', (v, prev, info) => ctx.log('info', 'CB:' + (info && info.type)));
+    ctx.global.watch('home.k', (v, prev, info) => ctx.log('info', 'CB:' + (info && info.type)), null);
     await ctx.keepAlive();
   `, { inject: { type: 'contextWriterState', scope: 'global', key: 'home.k', scriptId: 'writer', state: 'stopped', value: false }, stopBefore: true, stopAt: 40, injectAt: 120 });
   assert.doesNotMatch(text, /CB:/, 'stopped 后写者状态事件不得触发回调');

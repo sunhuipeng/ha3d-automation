@@ -53,7 +53,7 @@ test('global.watch：桶有值时注册即收到 replay 回调（prev=null）', 
   const { text } = await runWithMockHost(`
     ctx.global.watch('home.x', (v, prev, info) => {
       ctx.log('info', 'W:' + v + ':' + prev + ':' + (info.source || 'event'));
-    });
+    }, null);
     await ctx.sleep(120);
   `, {
     onRequest: (action) => (action === 'contextGet' ? 'on' : null),
@@ -63,7 +63,7 @@ test('global.watch：桶有值时注册即收到 replay 回调（prev=null）', 
 
 test('global.watch：桶无值不回放（fallback 场景留给 get）', async () => {
   const { text } = await runWithMockHost(`
-    ctx.global.watch('home.empty', () => ctx.log('info', 'SHOULD_NOT_FIRE'));
+    ctx.global.watch('home.empty', () => ctx.log('info', 'SHOULD_NOT_FIRE'), null);
     await ctx.sleep(120);
   `, {
     onRequest: (action) => (action === 'contextGet' ? undefined : null),
@@ -75,7 +75,7 @@ test('global.watch：真实事件先到则丢弃回放值（以事件为准）',
   const { text } = await runWithMockHost(`
     ctx.global.watch('home.race', (v, prev, info) => {
       ctx.log('info', 'W:' + v + ':' + (info.source || 'event'));
-    });
+    }, null);
     await ctx.sleep(200);
   `, {
     onRequest: (action, data, child) => {
@@ -91,7 +91,7 @@ test('global.watch：真实事件先到则丢弃回放值（以事件为准）',
 
 test('global.watch：off() 后回放值不回调', async () => {
   const { text } = await runWithMockHost(`
-    const off = ctx.global.watch('home.off', () => ctx.log('info', 'SHOULD_NOT_FIRE'));
+    const off = ctx.global.watch('home.off', () => ctx.log('info', 'SHOULD_NOT_FIRE'), null);
     off();
     await ctx.sleep(120);
   `, {

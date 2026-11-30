@@ -98,7 +98,7 @@ test('runner：ctx.global.watch 注册/回调/取消订阅协议', async () => {
   const r = runRunner(`
     const off = ctx.global.watch('sig.b', (v, p, info) => {
       ctx.log('info', 'WATCH:' + JSON.stringify(v) + ':' + JSON.stringify(p) + ':' + info.writerSid + ':' + info.namespace);
-    });
+    }, null);
     ctx.log('info', 'READY');
     await ctx.sleep(350);
     off();
@@ -238,12 +238,12 @@ test('executor：ctx.call 防递归深度、防重入（被调实例已在跑）
 const WATCHER = `
 ctx.global.watch('sig.c', (v, p, info) => {
   ctx.log('info', 'WATCH:' + JSON.stringify(v) + ':' + JSON.stringify(p) + ':' + info.writerSid + ':' + info.namespace);
-});
+}, null);
 ctx.log('info', 'READY');
 await ctx.keepAlive();
 `;
 const WRITER = `
-ctx.global.watch('sig.c', () => ctx.log('info', 'SELF'));
+ctx.global.watch('sig.c', () => ctx.log('info', 'SELF'), null);
 await ctx.global.set('sig.c', { n: 1 });
 await ctx.global.set('sig.c', { n: 1 });
 await ctx.global.set('sig.c', { n: 2 });

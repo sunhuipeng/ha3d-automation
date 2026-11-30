@@ -59,7 +59,7 @@ ctx 是脚本唯一能访问的宿主能力。所有 HA 调用经白名单转发
 2. **私有状态不镜像 HA**：本项目自用的运行时状态不要为了"看着统一"去建 HA helper 实体；只有 HA 侧确实有外部消费者时才单向输出。
 3. **影子读不隔离的后果**：影子实例 `ctx.global.set` 写 shadow 桶，但 `get` 读 production 桶——"影子写、自己读回"不成立。需要立刻读回自持的状态用内存变量，影子写入以日志为验证依据。
 4. **跨脚本读写用 `ctx.lock` 防并发环**；本脚本自己产生、自己消费的持久化状态用 `ctx.local.watch` 驱动重评。
-5. **写 `ctx.global` 键的脚本（事实源/写者）启动必须无条件写一次基线**：详见 §1.5 踩坑专节。
+5. **写 `ctx.global` 键的脚本（事实源/写者）启动必须无条件写一次基线，且值按"真实值优先、默认值兜底"两级策略取**：优先读当前 HA 状态按判据算出真值写入；算不出才用安全默认值；禁止把历史值原样当当前真值写回。无条件写是为建章/作废兜底，两级取值是为值正确——两者正交。详见 §1.5。
 
 ### 1.2 上下文接口总表
 
@@ -67,10 +67,10 @@ ctx 是脚本唯一能访问的宿主能力。所有 HA 调用经白名单转发
 |---|---|---|
 | `await ctx.global.get(key, fallback?)` | `key`: 键名（建议带业务前缀）；`fallback`: 键不存在时的值（缺省 `undefined`） | `Promise<any>`：键存在返回值（JSON 反序列化后的副本），否则返回 `fallback`。**所有实例一律读 `production`** |
 | `await ctx.global.set(key, value)` | `value`: 任意可 JSON 序列化值 | `Promise<{ ok:true, scope:'global', key }>`：写入按调用者模式隔离（影子→`shadow`、正式→`production`）。**同值 set 不触发 watch，但仍会盖章** |
-| `ctx.global.watch(key, cb, opts?)` | `cb`: `(value, prev, info)`；`opts`: `{ debounceMs? }`（写者失效防抖，缺省 5000） | 返回 `off()`（幂等取消订阅）。**默认回放**；只订阅 `production` |
+| `ctx.global.watch(key, cb, defaultValue, opts?)` | `cb`: `(value, prev, info)`；`defaultValue` **必填**：写者失效确认时框架兜底送达的值（值或 `() => value` 函数；`null` = 显式无兜底，失效事件维持存量值；缺省直接抛错）；`opts`: `{ debounceMs? }`（写者失效防抖，缺省 5000） | 返回 `off()`（幂等取消订阅）。**默认回放**；只订阅 `production` |
 | `await ctx.local.get(key, fallback?)` | 同上 | `Promise<any>`：读**自己通道**的桶（影子读 `sid:shadow`、正式读 `sid:production`），与 global 的读不隔离不同 |
 | `await ctx.local.set(key, value)` | 同上 | `Promise<{ ok:true, scope:'local', key }>` |
-| `ctx.local.watch(key, cb)` | `cb`: `(value, prev, info)` | 返回 `off()`（幂等）。**默认回放**；脚本内闭环，无跨脚本订阅/写者章/防抖 |
+| `ctx.local.watch(key, cb, opts?)` | `cb`: `(value, prev, info)`；`opts`: `{ debounceMs? }`（值防抖尾沿合并，**缺省 300ms**，`0` 显式关闭） | 返回 `off()`（幂等）。**默认回放**；脚本内闭环，无跨脚本订阅/写者章 |
 
 `key` 校验规则：`^[A-Za-z0-9_.:-]{1,128}$`，非法抛错。值必须可 JSON 序列化。
 
@@ -80,34 +80,47 @@ ctx 是脚本唯一能访问的宿主能力。所有 HA 调用经白名单转发
 
 | 事件 | `info` | `value` / `prev` |
 |---|---|---|
-| 值变化（含回放） | `{ key, writerSid, namespace, source? }`，回放时 `source='replay'`、`prev=null` | 真实值 |
-| 写者状态 | `{ key, writerSid, namespace, type:'writerState', state, reason }` | `value = prev` = 当前存量值（不能当成"值变了"） |
+| 值变化（含回放） | `{ key, writerSid, namespace, source?, baseline?, defaultCleared? }`；回放时 `source='replay'`、`prev=null`；写者启动基线写入带 `baseline=true`；**作废兜底的那次值事件带 `defaultCleared=true`** | 真实值 |
+| 写者状态 | `{ key, writerSid, namespace, type:'writerState', state, reason, usingDefault? }` | `prev` = 存量值；`value` 缺省 = 存量值（不能当成"值变了"）；进兜底态或兜底未作废时 = 兜底值、`usingDefault=true` |
 
-**回放语义**：注册时异步拉 `{v, w, ws}`（值+写者+写者状态）。桶有值立即回调一次（`prev=null`、`source='replay'`）；桶无值不回调（fallback 场景留给 `get`）；回放值未到达前已有真实事件则丢弃回放。**写者状态折叠**：写者实例状态变化（started/stopped/error/paused）折叠进同一回调，非 running 持续 `debounceMs` 才上报 down（到点向宿主复查，漏收恢复事件时静默复位），恢复 running 立即上报并取消计时；注册时写者已非 running 同样过防抖。写者状态看的是**正式实例**（影子写 shadow 桶不影响正式读者）。
+**回放语义**：注册时异步拉 `{v, w, ws, empty}`（值+写者+写者状态）。桶有值立即回调一次（`prev=null`、`source='replay'`）；桶无值不回调（兜底场景留给 `defaultValue`、fallback 场景留给 `get`）；回放值未到达前已有真实事件则丢弃回放。**写者状态折叠**：写者实例状态变化（started/stopped/error/paused）折叠进同一回调，非 running 持续 `debounceMs` 才上报 down（到点向宿主复查，漏收恢复事件时静默复位），恢复 running 立即上报并取消计时；注册时写者已非 running 同样过防抖。写者状态看的是**正式实例**（影子写 shadow 桶不影响正式读者）。
 
-**案例：事实 + 写者健康单通道消费**（audr76je 迁移后的真实写法）
+**默认值兜底 + 兜底状态机（2026-11-29）**：**第三参必填**——写者失效时的兜底策略必须显式表态：值或 `() => value` 函数；`null` = 显式无兜底（失效事件维持存量值）；缺省（undefined）直接抛错。框架为每个订阅维护一个**兜底态**（defaulting），业务层只消费回调的 `value`，不必自己跟踪写者健康/维护粘性标志：
+
+| 阶段 | 触发 | 回调 `value` | `info` 标记 |
+|---|---|---|---|
+| 进兜底 | 写者失效持续 `debounceMs` 确认 | 兜底值（defaultValue 求值结果） | `type:'writerState'`、`state` 非 running、`usingDefault=true` |
+| **兜底期间依赖恢复** | 写者 running 但**尚未写入真值** | **继续送兜底值**（不绕过兜底） | `type:'writerState'`、`state:'running'`、`usingDefault=true` |
+| **作废兜底** | 写者写入真值（含启动基线同值 set） | 真实值 | 值事件 `defaultCleared=true`、`baseline=true`（启动首写） |
+| 再兜底 | 写者再次失效确认 | 兜底值 | 同「进兜底」 |
+
+- **消费者级策略**：每个订阅者有自己的兜底态与兜底值（同一 key 不同订阅者可传不同 defaultValue）；`debounceMs` 仍是通道级（key 定格）——两者分层。
+- **函数形式**：兜底时刻在脚本 realm 内**同步**调用（可读当前时间/上下文），约定纯同步无 IO；抛错/超时/返回 `undefined`/`null`/返回 Promise 一律降级为存量值并记 warn（`null` 返回 = 本次无兜底）。兜底值缓存到作废为止，恢复 running 期间复用同一值。
+- **三不兜底**：**回放不兜底**（注册时值事件 `source='replay'`，不进兜底态也不清兜底）；写者无章（writerSid 未知）兜底不触发——章必须由写者无条件写基线建立（§1.5）；`defaultValue=null` 的订阅全程无兜底态、行为同旧版。
+- **启动基线强制通知**：写者正式实例对每个 global key 的**启动首写**带 `baseline=true`，即使值与存量相同也发一次 `contextChange`（context.js `set` 第六参 force）——否则写者重启写回同值时兜底作废信号会丢。普通同值 set 仍不发（防刷屏）。
+- **不再有三参兼容**：`watch(key, cb, { debounceMs })` 旧形态会抛错（必填校验）——opts 一律放第四参，勿把 `{debounceMs}` 当第三参传。
+
+**案例：兜底状态机收口后的单通道消费**（业务层零粘性判断，只消费 value）
 
 ```js
-const off = ctx.global.watch('home.highPower', (value, prev, info) => {
-  if (info.type === 'writerState') {
-    // 依赖健康：state='running' 恢复 / 其他=失效；value=prev=存量值，绝不当 highPower 事实
-    if (info.state === 'running') depHealthy = true;
-    else { depHealthy = false; forcedByDep = true; }
-    requestEvaluate('写者状态');
-    return;
-  }
-  if (info.source === 'replay') lastPowerFact = value === true; // 基线裁决
-  else lastPowerFact = value === true;                          // 后续通知
-  requestEvaluate('highPower 通知');
-}, { debounceMs: 5000 });
-// 不再需要时 off()
+let lastFact = null;
+const off = ctx.global.watch('home.highPower', (value) => {
+  // 失效→兜底值、恢复未写真值→仍兜底值、写者写真值→真实值（框架全包办）
+  lastFact = value === true;
+  requestEvaluate('highPower 变化');
+}, true, { debounceMs: 5000 });   // defaultValue 必填：true=失效/兜底期按安全默认裁决；无兜底诉求传 null
+// 可选：想区分信号时用 info.usingDefault（兜底中）/ info.defaultCleared（刚作废）/ info.state（running）
 ```
+
+**旧写法兼容**（自己维护 `forcedByDep` 粘性）：仍可工作——`info.type==='writerState'` 回调照收，但恢复 running 时 `value` 现在是兜底值而非存量值，切勿把 writerState 的 value 当真实事实消费；真实事实只看值事件。
 
 回调内可继续 `set`（跨实例互写要自行用 `ctx.lock` 防循环）；写者自己不收到自己写的回调。
 
 ### 1.4 ctx.local.watch — 脚本内闭环（默认回放）
 
-**事件来源只有两个**：本 runner 的 `ctx.local.set`、仿真注入（`inject_context scope=local`）。无跨脚本订阅、无写者章、无防抖。`info = { key, scope:'local', source:'set'|'replay' }`；同值 `set` 不触发；真实事件先到丢弃在途回放值。
+**事件来源只有两个**：本 runner 的 `ctx.local.set`、仿真注入（`inject_context scope=local`）。无跨脚本订阅、无写者章。`info = { key, scope:'local', source:'set'|'replay', merged? }`；同值 `set` 不触发；真实事件先到丢弃在途回放值。
+
+**值防抖（opts.debounceMs，2026-11-29）**：`{ debounceMs: N }`（N>0）开启**尾沿防抖合并**（与实体 `ctx.watch` 同口径）——窗口开在首个事件，静默 N ms 后取最后一个事件回调，`info.merged` = 窗口内合并的事件数；合并场景 `(value, prev)` 是最后一个事件的前后值。**回放不防抖**（注册即发快照）。**缺省 300ms = 尾沿合并**（与实体 `ctx.watch` 同口径；`{ debounceMs: 0 }` 显式关闭回逐事件回调）。防抖计时走受控定时器（仿真 advance 可推动、off/stop 统一清理）。
 
 **案例：持久化状态驱动重评**（替代手写"set 完再手动调一次评估"）
 
@@ -120,15 +133,45 @@ ctx.local.watch('bath.doneDate', (v, prev, info) => {
 await ctx.local.set('bath.doneDate', ctx.time.today()); // 自动触发上面的 watch
 ```
 
-### 1.5 踩坑：写者脚本必须无条件写启动基线（m7orioe9 2026-11-28）
+### 1.5 写者启动基线：值来源两级策略 + 无条件写（m7orioe9 2026-11-28）
 
-凡是**负责写某个 `ctx.global` 键**的脚本（该键的事实源/权威写者），启动段必须**无条件**写一次基线：
+凡是**负责写某个 `ctx.global` 键**的脚本（该键的事实源/权威写者），启动段必须**无条件**写一次基线。写什么值、怎么取值，遵守**"真实值优先、默认值兜底"两级策略**：
+
+**第一级——能算出真值就算真值（优先）**：启动后先读当前 HA 各项状态实体（`ctx.ha.num/state`），按脚本业务判据**现场算出当前真值**，拿这个真值写基线。目标是让全局上下文在启动这一刻就反映真实世界，而不是上次退出时的快照。
 
 ```js
-let state = false;                        // 内存默认值，仅作起点
-// ... 从 HA 或历史值恢复出 state ...
-await ctx.global.set(GLOBAL_KEY, state);  // ✅ 无条件：不看 hasSeed、不看值是否变化
+// 正例：读 HA 当前值现场算真值
+const p1 = await ctx.ha.num('sensor.p_wok', 0);
+const p2 = await ctx.ha.num('sensor.p_oven', 0);
+const state = (p1 + p2) > 800;            // 按判据算出当前真值
+await ctx.global.set(GLOBAL_KEY, state);  // ✅ 无条件写：不看 hasSeed、不看值是否变化
 ```
+
+**第二级——算不出真值才用默认值（兜底）**：依赖实体 `unavailable`/`unknown`/缺失，或判据依赖时间窗确认而启动瞬间没有观测样本（如"连续 3 秒大功率"这类需要 hold 的裁决），确实无法现场求出真值时，才退而用一个**安全默认值**写入——默认值按业务的安全侧定（如规避/保护类取"保守 true"），并在日志写明"基线取默认值＋原因"。
+
+```js
+// 正例：算不出（实体无效）→ 安全默认值兜底 + 日志说明
+const raw = await ctx.ha.state('sensor.some');   // 实体不存在/断线时返回 null
+let state, reason;
+if (ctx.invalid(raw)) {
+  state = true;                            // 安全侧默认
+  reason = '依赖实体无效，基线取默认值';
+} else {
+  state = resolveByBusiness(raw);          // 现场算真值
+  reason = '现场算真值';
+}
+ctx.log('info', `启动基线｜${reason}｜${GLOBAL_KEY}=${state}`, 'n_start');
+await ctx.global.set(GLOBAL_KEY, state);  // ✅ 无论哪一级都无条件写
+```
+
+**禁止的反模式**：把 `ctx.global.get(key)` 读到的**历史值原样当当前真值写回**：
+
+```js
+let state = await ctx.global.get(GLOBAL_KEY, false);  // ❌ 历史值当当前真值
+await ctx.global.set(GLOBAL_KEY, state);
+```
+
+历史值是上次退出时的快照，重启期间设备状态可能已变；把它当真值写回 = 把过期事实发布给所有依赖方。历史值**最多**作为"算不出真值时的参考输入之一"（如给 hold 一个 `initial` 起点），不能替代现场重算；且即便参考了历史值，写入仍要无条件执行（见下）。
 
 **踩过的坑（m7orioe9 v1）**：
 
@@ -138,9 +181,9 @@ const hasSeed = await ctx.global.get(GLOBAL_KEY) != null;
 if (!hasSeed) await ctx.global.set(GLOBAL_KEY, false);  // ❌ 全局键已有历史值时永远跳过
 ```
 
-表现：脚本重启后读到历史值 `false`，`hasSeed=true` 跳过 `set`，**写者章 `writers[GLOBAL_KEY]` 始终建立不起来**。消费方（如 audr76je）用 `global.watch(..., {debounceMs:5000})` 监听写者状态时，因存储层没有写者章，折叠通道无从派发，`info.type='writerState'` 的失效事件永远不来——依赖失效监管整段形同虚设。初次运行时若 `state === next` 被幂等判断拦掉，同样不建章。**"值是对的"不等于"章是有的"**：章只在 `set` 调用时落盘。
+表现：脚本重启后读到历史值 `false`，`hasSeed=true` 跳过 `set`，**写者章 `writers[GLOBAL_KEY]` 始终建立不起来**。消费方（如 audr76je）用 `global.watch(..., null, {debounceMs:5000})` 监听写者状态时，因存储层没有写者章，折叠通道无从派发，`info.type='writerState'` 的失效事件永远不来——依赖失效监管整段形同虚设。初次运行时若 `state === next` 被幂等判断拦掉，同样不建章。**"值是对的"不等于"章是有的"**：章只在 `set` 调用时落盘。
 
-**为什么无条件写是安全的**：框架 `context.js` 的 `set` 是**先盖章 `writers[k]=sid`，再判值变化才发 change 事件**。所以同值 `set` 照样盖章（正是我们要的），但不会向订阅者误发值变化（不会误触发消费者裁决）。写基线是为了建章，不是为了改值。
+**为什么无条件写是安全的**：框架 `context.js` 的 `set` 是**先盖章 `writers[k]=sid`，再判值变化才发 change 事件**（唯一例外：启动首写强制发一次带 `baseline=true` 的 change，供兜底中的消费方作废兜底态）。所以同值 `set` 照样盖章（正是我们要的），普通同值 set 不会向订阅者误发值变化（不会误触发消费者裁决）。**无条件写解决"章有无"的问题，两级取值策略解决"值对错"的问题——两者正交，缺一不可**：章缺失则依赖失效监管形同虚设；值取错（拿过期历史值当真值）则依赖方基于错误事实裁决。
 
 **两个边界**：
 - 影子实例写 `shadow` 桶、正式实例写 `production` 桶；消费方统一读 `production`，所以章必须等**正式实例**启动写才落地——影子验证阶段看不到生产桶的章是正常的，发布后才生效。
@@ -150,9 +193,9 @@ if (!hasSeed) await ctx.global.set(GLOBAL_KEY, false);  // ❌ 全局键已有�
 
 | 接口 | 注册即回放？ | 回调参数 | 备注 |
 |---|---|---|---|
-| `ctx.global.watch(key, cb, opts?)` | **是**（桶有值时） | `(value, null, info)`，`info.source='replay'`、`info.writerSid`=存储写者 | 桶无值不回放；真实事件先到丢弃回放值；写者状态事件 `info.type='writerState'` 走同一回调 |
-| `ctx.local.watch(key, cb)` | **是**（桶有值时） | `(value, null, info)`，`info.source='replay'` | 脚本私有桶、runner 内闭环；同值 `set` 不触发；无写者章/健康防抖 |
-| `ctx.ref(v).watch(cb, opts?)` | **否**（`{immediate:true}` 可开） | `(value, null, info)`，`info.source='replay'` | 初始值在创建处已知；要"先跑一遍"直接读 `a.value` 或开 immediate |
+| `ctx.global.watch(key, cb, defaultValue, opts?)` | **是**（桶有值时） | `(value, null, info)`，`info.source='replay'`、`info.writerSid`=存储写者 | 桶无值不回放；真实事件先到丢弃回放值；写者状态事件 `info.type='writerState'` 走同一回调（失效方向按 `defaultValue` 兜底 `value`） |
+| `ctx.local.watch(key, cb, opts?)` | **是**（桶有值时） | `(value, null, info)`，`info.source='replay'` | 脚本私有桶、runner 内闭环；同值 `set` 不触发；无写者章/健康防抖（值防抖可经 `opts.debounceMs` 开启，回放不防抖） |
+| `ctx.ref(v).watch(cb, opts?)` | **否**（`{immediate:true}` 可开） | `(value, null, info)`，`info.source='replay'` | 初始值在创建处已知；要"先跑一遍"直接读 `a.value` 或开 immediate；`opts.debounceMs` 值防抖尾沿合并**缺省 300ms**（回放不防抖；`0` 显式关闭） |
 | `ctx.watch(entityIds, cb, opts?)`（实体订阅） | **否** | `(nextObj, prevObj, extra)` | 只在实体变化时触发；启动基线自己 `ctx.ha.state/entity` 拉；**缺省 300ms 尾沿防抖合并**（同波多实体只回调一次，`extra={merged, entityIds}`；`debounceMs:0` 逐事件，`extra`=实体 id） |
 | `ctx.hold` 的 watch 回调 | **否** | `(satisfied, prev, info)` | 只在状态切换时通知；初始态由 `initial` 决定 |
 
@@ -368,7 +411,7 @@ function requestEvaluate(reason) {
     catch (e) { ctx.log('error', `评估异常（${reason}）：${e?.message || e}`, 'n_eval'); }
   });
 }
-ctx.global.watch(POWER_KEY, (v, p, info) => requestEvaluate('m7 通知'));
+ctx.global.watch(POWER_KEY, (v, p, info) => requestEvaluate('m7 通知'), null);
 ctx.watch([ID.temp, ID.wh], () => requestEvaluate('实体推送'));
 ```
 
@@ -392,9 +435,11 @@ ctx.watch([ID.temp, ID.wh], () => requestEvaluate('实体推送'));
 | 接口 | 参数 | 返回值 |
 |---|---|---|
 | `ctx.ref(initial?)` | `initial`: 初始值，缺省 `null` | `ref` 句柄：`.value` 可读写 accessor；`.watch(cb, opts?)` 返回 `off()` |
-| `ref.watch(cb, opts?)` | `cb`: `(value, prev, info)`，`info={source:'set'|'replay'}`；`opts.immediate`: 打开回放 | `off()`（同一 ref 可多次 watch） |
+| `ref.watch(cb, opts?)` | `cb`: `(value, prev, info)`，`info={source:'set'|'replay', merged?}`；`opts.immediate`: 打开回放；`opts.debounceMs`: 值防抖尾沿合并（**缺省 300ms**，`0` 显式关闭） | `off()`（同一 ref 可多次 watch） |
 
-**赋值判定**：与旧值相等则静默吞掉（标量严格相等、对象/数组按 JSON 结构比较）；不同才更新并按注册顺序同步派发。**默认不回放**（初始值创建处已知），要"先跑一遍"直接读 `a.value` 或开 `{immediate:true}`。stop 后赋值仍更新内部值，但不再触发 watcher。
+**赋值判定**：与旧值相等则静默吞掉（标量严格相等、对象/数组按 JSON 结构比较）；不同才更新并按注册顺序同步派发。**`.value` 永远即时更新**（读侧拿最新），防抖只合并回调派发。**默认不回放**（初始值创建处已知），要"先跑一遍"直接读 `a.value` 或开 `{immediate:true}`（回放不防抖）。stop 后赋值仍更新内部值，但不再触发 watcher。
+
+**值防抖（opts.debounceMs，2026-11-29）**：**缺省 300ms 尾沿合并**（与实体 `ctx.watch` / local.watch 同口径）——窗口开在首个赋值事件，静默 300ms 后取最后一个事件回调，`info.merged` = 窗口内合并的事件数；合并场景 `(value, prev)` 是最后一个事件的前后值；`{ debounceMs: 0 }` 显式关闭回逐事件回调；off() 取消在途窗口。
 
 **案例**：
 

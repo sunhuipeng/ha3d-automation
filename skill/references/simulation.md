@@ -84,6 +84,8 @@ node skill/tools/mcp-call.cjs automation_sim_snapshot '{"scriptId":"<id>","since
 
 节奏建议：**每次只推进到下一个判据边界前后**（如 2999 / 3000ms），先看 `writes` 再下结论。
 
+**踩坑：`inject_entity` 后判据脚本的计时起点会晚 300ms**——`ctx.watch` 实体订阅缺省 300ms 尾沿防抖（§4.4），注入后回调不是立即触发，而是 `advance ≥300ms` 后才进脚本、才开始 `ctx.hold` 之类的计时。所以"注入实体后验证 3s/30s 确认"的用例，必须**先 `advance 300` 消化防抖、再推进判据时长**（写成 `inject → advance 300 → advance 2699 → 断言不写 → advance 301 → 断言写`），否则写意图会整体晚 300ms 导致边界断言误判。真实案例：m7orioe9 v4 老用例写于该默认生效前，升级后全部晚 300ms，按此修正后全绿（见 `skill/.fixtures/m7orioe9/`）。若脚本用 `ctx.watch(ids, cb, { debounceMs: 0 })` 显式关闭防抖，则无此偏移、可逐事件立即断言。
+
 ### 4.2 批量用例（推荐，一次跑完 + 断言）—— case.json DSL 完整说明
 
 ```bash
@@ -217,7 +219,7 @@ node skill/tools/case.cjs push <id>/<name> --run-fixture      # 走服务端 sim
 | `ctx.call` | 仿真宿主直接回 **mock 回执** `{id, version:0, mode:'shadow', started:true, mocked:true}`——只证明"调用链路走到了" | ✅ 调用后的后续逻辑；❌ 被调脚本真的执行、其内部动作（那是它自己的仿真/影子的事） |
 | `ctx.task.status` | 读虚拟任务表；**没注入过的脚本默认 `stopped`**，返回结构与真实模式一致（`version:0, mode:'production'`） | ✅ 依赖各状态分支的读侧反应 |
 | `ctx.task.require` | **完全可验证**：轮询定时器走虚拟时钟（只有 `advance` 才走），靠反复 `taskStatus` 轮询推进 | ✅ `inject_task {state:'running'}` 验放行；不注入 + `advance` 推过 timeout 验超时抛错/降级（timeout 是虚拟时间） |
-| `ctx.global.watch` | **注册回放读虚拟桶**：仿真宿主 `contextGet` 无值返回 undefined → 桶无值不回放，与真实口径一致；回放值与 `inject_context` 派发的事件共用同一回调（`info.source='replay'` 可区分）。**写者状态折叠可验**：`inject_context` 带 `writer` 盖章后，`inject_task` 改写者状态即派发 `contextWriterState`，防抖走虚拟时钟（`advance` 可推动）；seed 预置的 global 键**无写者**，要验写者失效必须先 `inject_context` 盖章（`sim_run_steps` 的 `inject_context` 同样支持 `writer` 字段；脚本注册早于盖章步骤时，首个带 `writerSid` 的值事件会补建写者缓存，down 防抖仍可验） | ✅ 基线裁决 + 值通知 + 写者失效/恢复全链路 |
+| `ctx.global.watch` | **注册回放读虚拟桶**：仿真宿主 `contextGet` 无值返回 undefined → 桶无值不回放，与真实口径一致；回放值与 `inject_context` 派发的事件共用同一回调（`info.source='replay'` 可区分）。**写者状态折叠可验**：`inject_context` 带 `writer` 盖章后，`inject_task` 改写者状态即派发 `contextWriterState`，防抖走虚拟时钟（`advance` 可推动）；seed 预置的 global 键**无写者**，要验写者失效必须先 `inject_context` 盖章（`sim_run_steps` 的 `inject_context` 同样支持 `writer` 字段；脚本注册早于盖章步骤时，首个带 `writerSid` 的值事件会补建写者缓存，down 防抖仍可验）。**兜底状态机可验（2026-11-29）**：`inject_task {state:'stopped'}` + `advance` 过防抖 → 回调收兜底值（`info.usingDefault=true`）；再 `inject_task {state:'running'}` → 仍收兜底值（未写真值、不绕过兜底）；再 `inject_context {scope:'global', key, value, writer}` 写回真值 → 回调收真值 + `info.defaultCleared=true`（作废兜底）；再 `inject_task {state:'stopped'}` + `advance` → 再次兜底。业务层只断言 `value`，无需粘性标志 | ✅ 基线裁决 + 值通知 + 兜底→作废→再兜底全链路 |
 | `ctx.local.watch` | **注册回放读虚拟 local 桶**：`inject_context scope=local`（缺省）会 dispatch `contextChange` 进回调（`info.source='set'`，回放为 `'replay'`）；脚本内 `ctx.local.set` 同样触发。仿真注入是 local 唯一外部写入源，不派发就验不到 | ✅ 私有持久化状态驱动重评、回放 vs 注入区分 |
 | `ctx.watch`（实体订阅） | `inject_entity` 直接触发订阅回调；**缺省 300ms 尾沿防抖走虚拟时钟**——同批多条 `inject_entity` 要在**最后一条之后 `advance ≥300ms`** 才见回调（合并 `info={merged, entityIds}`）；`debounceMs:0` 时逐条立即回调（`extra`=实体 id）。要验"同波合并"就连注两条 + `advance 300`；要验"两条独立回调"就在两条之间 `advance ≥300` | ✅ 同波合并 / 独立触发 / 尾沿值三种路径 |
 | `ctx.ref` | 纯脚本进程内机制，与虚拟时钟无关，仿真下语义不变（同值静默、结构比较、`immediate` 回放） | ✅ 可直接验赋值通知行为 |

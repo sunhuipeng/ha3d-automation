@@ -65,8 +65,13 @@ function createCore({ emit, clock }) {
   const globalWriter = new Map();  // ctx.global.watch 写者缓存：key -> { w, state }（来自注册时 withMeta）
   const writerDebounce = new Map(); // 写者失效防抖：key -> timer（持续 debounceMs 仍非 running 才上报）
   const globalDebounceMs = new Map(); // key -> 防抖时长（首次注册的 opts 定格，默认 5000）
+  const globalDefault = new Map(); // ctx.global.watch 默认值：cb -> defaultValue（值或函数；消费者级策略，与通道级 debounceMs 分层）
+  const globalDefaulting = new Map(); // ctx.global.watch 兜底态：cb -> true（失效确认后进兜底，真值写入才作废；消费者级）
+  const globalDefaultVal = new Map(); // ctx.global.watch 兜底值缓存：cb -> 求值后的兜底值（恢复 running 期间继续送同一兜底值，不绕过兜底）
   const localSubs = new Map();     // ctx.local.watch：key -> Set<cb>（脚本私有桶，runner 内闭环，无 IPC 订阅）
   const entityDebounce = new Map(); // ctx.watch 实体防抖：cb -> { timer, state, prev, eids, count }（同一次注册的多个实体合并进同一窗口）
+  const localDebounceMs = new Map(); // ctx.local.watch 值防抖：cb -> ms（缺省 300ms 尾沿合并；{debounceMs:0} 显式关闭）
+  const localDebounce = new Map();  // ctx.local.watch 值防抖态：cb -> { timer, value, prev, source, count }
   const localReplay = new Map();   // ctx.local.watch 默认回放：cb -> key（真实事件先到则丢弃回放值）
   const timers = new Map();        // ctx.after 定时器：id -> timeout（stop 时统一清理）
   const intervals = new Set();     // sandbox.setInterval 建立的循环定时器（stop 时统一 clear）
@@ -132,6 +137,33 @@ function createCore({ emit, clock }) {
       if (!set.size && onEmpty) onEmpty();
       return true;
     };
+  }
+
+  /* debounceMs 归一化（ctx.watch 实体 / ctx.local.watch / ctx.ref.watch 三家共用口径）：
+   * 显式传值时 >0 取之、<=0 或非数一律 0（关闭）；缺省用 defaultMs。
+   * 例：resolveDebounceMs(opts, 300) —— 实体 watch / local.watch / ref.watch 缺省 300 开、{debounceMs:0} 显式关。 */
+  function resolveDebounceMs(opts, defaultMs) {
+    if (!opts || opts.debounceMs == null) return defaultMs;
+    const n = Number(opts.debounceMs);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  }
+
+  /* 尾沿防抖合并内核（同上三家共用）：窗口开在首个事件，静默 ms 后取最后一个事件回调。
+   * slot = 调用方持有的防抖态 { timer, count }（可带任意载荷字段，如 state/prev/eids）；
+   * absorb() 负责载荷赋值（闭包捕获本次事件），onExpire() 构造 info 并回调（可读
+   * slot.count 作 merged；count 由本内核在回调后统一归零）。
+   * 统一 stopped 防线：到点回调先查 stopped 再派发（原先 entity 版靠 stop() 清 timer
+   * 兜底、local/ref 版自查——三家口径就此合一；stop() 清 timer 仍是主防线）。 */
+  function trailingDebounce(slot, ms, absorb, onExpire) {
+    absorb();
+    slot.count += 1;
+    if (slot.timer) return; // 窗口已开：只吸收最新事件，计时不到点不回调
+    slot.timer = clk.setTimeout(() => {
+      slot.timer = null;
+      if (ctxRuntime.stopped) return;
+      onExpire();
+      slot.count = 0;
+    }, ms);
   }
 
   /* 一次性受控定时器的单一入口：注册表存宿主句柄，对外只返回序号。
@@ -251,13 +283,62 @@ function createCore({ emit, clock }) {
     return { sandbox, context, conv };
   }
 
+  /* defaultValue 求值（realm 内同步执行，可读兜底时刻的时间/上下文）：
+   * null（显式无兜底）/ 函数返回 undefined 或 null → 无兜底（维持存量值）；
+   * 返回 Promise → 不支持异步，按无兜底降级；
+   * 抛错/同步超时 → 同样降级并记 warn，绝不因兜底计算失败打断写者状态派发。 */
+  function resolveDefault(cb, storedValue) {
+    const dv = globalDefault.get(cb);
+    if (dv === undefined || dv === null) return undefined;
+    if (typeof dv !== 'function') return dv;
+    if (!vmCtx) return undefined;
+    let v;
+    try {
+      vmCtx.__dfltFn = dv;
+      v = vm.runInContext('__dfltFn()', vmCtx, { timeout: cbTimeoutMs });
+    } catch (e) {
+      emit({ type: 'log', level: 'warn', message: '[global.watch] defaultValue 函数执行失败，本次降级为存量值：' + (e && e.message || e) });
+      return undefined;
+    }
+    if (v && typeof v.then === 'function') {
+      emit({ type: 'log', level: 'warn', message: '[global.watch] defaultValue 函数返回了 Promise，不支持异步兜底，本次降级为存量值' });
+      return undefined;
+    }
+    return v === null ? undefined : v; // 函数返回 null 同静态 null：显式无兜底
+  }
+
   /* 写者状态折叠的共享实现（api 定义与事件派发两处共用）：
-   * fireWriterState：按值变化同款签名回调全部订阅者，value = prev = 当前存量值 */
+   * fireWriterState：按值变化同款签名回调全部订阅者。
+   * prev 恒为存量值（兜底前的最后真实值）。兜底是订阅级状态机（globalDefaulting）：
+   *   ① 失效方向（state !== 'running'）：resolveDefault 有值 → 进兜底态、缓存兜底值，
+   *      value=兜底值、info.usingDefault=true；无兜底（null/降级）则不进态。
+   *   ② 恢复 running 且仍在兜底态：继续送缓存兜底值（不绕过兜底），info 仍带 usingDefault，
+   *      仅 state='running' 告知依赖已回；等写者写入真值（dispatchGlobalChange）才作废。
+   *   ③ 恢复 running 且不在兜底态：维持旧语义送真实存量值（history/兼容）。
+   * 值事件（dispatchGlobalChange）到来即清兜底态、送真值、info.defaultCleared=true。 */
   function fireWriterState(key, value, sid, state, reason) {
     const set = globalSubs.get(key);
     if (!set || !set.size || ctxRuntime.stopped) return;
     const info = { key, writerSid: sid, namespace: 'production', type: 'writerState', state, reason: reason || '' };
-    for (const cb of [...set]) guardedCall(cb, [value, value, info]);
+    for (const cb of [...set]) {
+      let v = value;
+      let usingDefault = false;
+      const defaulting = globalDefaulting.has(cb);
+      if (state !== 'running') {
+        const dv = resolveDefault(cb, value);
+        if (dv !== undefined) {
+          v = dv;
+          usingDefault = true;
+          globalDefaulting.set(cb, true);
+          globalDefaultVal.set(cb, dv);
+        }
+      } else if (defaulting) {
+        /* 依赖恢复但未收到真值：保持兜底，不绕过（用户口径：期间不绕过已实现的兜底逻辑） */
+        v = globalDefaultVal.has(cb) ? globalDefaultVal.get(cb) : value;
+        usingDefault = true;
+      }
+      guardedCall(cb, [v, value, usingDefault ? { ...info, usingDefault: true } : info]);
+    }
   }
   /* 防抖到点复查：仍非 running 才上报 down；期间恢复（漏收 up 事件）则静默复位 */
   function armWriterDebounce(key) {
@@ -286,7 +367,7 @@ function createCore({ emit, clock }) {
     };
     /* ctx.local：脚本私有桶（按 sid:通道 隔离），产生与消费都在同一 runner 内——
      * watch 完全在 runner 内部闭环：set 写完后就地派发，不走 IPC 订阅表、
-     * 不盖写者章、无写者健康折叠、无防抖。读侧仍走宿主（仿真/落盘一致）。 */
+     * 不盖写者章、无写者健康折叠；值防抖缺省 300ms 尾沿合并（{debounceMs:0} 显式关闭）。读侧仍走宿主（仿真/落盘一致）。 */
     if (scope === 'local') {
       api.set = async (key, value) => {
         const k = String(key == null ? '' : key);
@@ -299,15 +380,23 @@ function createCore({ emit, clock }) {
         }
         return result;
       };
-      /* ctx.local.watch(key, cb)：默认回放——桶有值立即回调一次（prev=null、source='replay'），
+      /* ctx.local.watch(key, cb, opts?)：默认回放——桶有值立即回调一次（prev=null、source='replay'），
        * 桶无值不回放；真实事件先到则丢弃在途回放值。回调 (value, prev, info)，
-       * info = { key, scope:'local', source:'set'|'replay' }。返回 off()（幂等）。 */
-      api.watch = (key, cb) => {
+       * info = { key, scope:'local', source:'set'|'replay', merged? }。返回 off()（幂等）。
+       * opts = { debounceMs? }：**尾沿防抖合并**（与 ctx.watch 实体防抖同口径）——窗口开在
+       *   首个事件，静默 debounceMs 后取最后一个事件回调，info.merged = 窗口内合并的事件数；
+       *   合并场景 (value, prev) 是最后一个事件的前后值。回放不防抖（注册即发的快照）。
+       *   缺省 300ms = 尾沿合并（与实体 ctx.watch 同口径；{debounceMs:0} 显式关闭回逐事件）；
+       *   防抖计时走
+       *   受控定时器（仿真 advance 可推动、off/stop 统一清理）。 */
+      api.watch = (key, cb, opts = {}) => {
         const k = String(key == null ? '' : key);
         if (!k || typeof cb !== 'function') throw new Error('ctx.local.watch 需要 key 与回调函数');
+        const ms = resolveDebounceMs(opts, 300);
         let set = localSubs.get(k);
         if (!set) { set = new Set(); localSubs.set(k, set); }
         set.add(cb);
+        if (ms > 0) localDebounceMs.set(cb, ms);
         localReplay.set(cb, k);
         request('contextGet', { scope: 'local', key: k }).then((v) => {
           if (ctxRuntime.stopped) return;
@@ -319,30 +408,50 @@ function createCore({ emit, clock }) {
         }).catch(() => localReplay.delete(cb));
         return makeOff(set, cb, () => {
           localReplay.delete(cb);
+          const p = localDebounce.get(cb);
+          if (p && p.timer) clk.clearTimeout(p.timer);
+          localDebounce.delete(cb);
+          localDebounceMs.delete(cb);
           if (!set.size) localSubs.delete(k);
         });
       };
     }
-    /* ctx.global.watch(key, cb, opts?)：只订阅 global；local 是脚本私有桶，没有跨脚本变更源。
+    /* ctx.global.watch(key, cb, defaultValue, opts?)：只订阅 global；local 是脚本私有桶，没有跨脚本变更源。
+     * key / cb / defaultValue 三个参数必填——defaultValue 是写者失效时的兜底策略，必须显式表态：
+     *   null = 显式无兜底（失效事件维持存量值）；值或 () => value 函数 = 失效方向送兜底值。
      * 回调签名 (value, prev, info)。两种事件共用同一签名，靠 info.type 区分：
      *   ① 值变化（type 缺省）：info = { key, writerSid, namespace, source? }；
      *   ② 写者状态（info.type='writerState'）：写者实例状态变化折叠进同一回调，
-     *      info = { key, writerSid, namespace, type:'writerState', state, reason }，
-     *      value = prev = 当前存量值（旧消费者当作"值没变的通知"消化，天然兼容）。
+     *      info = { key, writerSid, namespace, type:'writerState', state, reason, usingDefault? }，
+     *      prev = 存量值（兜底前的最后真实值）；value 默认 = 存量值（null 兜底者当作"值没变的通知"
+     *      消化，天然兼容）；defaultValue 非 null 且处于失效方向（state !== 'running'）时，
+     *      value = 兜底值、info.usingDefault = true（默认值/兜底值：值或 () => value 函数，消费者级
+     *      策略——不同订阅者可有不同兜底；函数在兜底时刻 realm 内同步调用，抛错/超时/返回
+     *      undefined/null/返回 Promise 一律降级为存量值并记 warn）。
      * opts = { debounceMs? }：写者失效防抖——非 running 持续 debounceMs 才上报 down，
      *   恢复 running 立即上报并取消计时（防抖计时走虚拟时钟，仿真 advance 可推动）；
      *   首次注册的 opts 定格该 key 的时长（多回调共享一个 key 通道），缺省 5000。
      * 回放：注册即拉 {v, w, ws}——桶有值立即按值变化回调一次（prev=null、source='replay'，
      *   writerSid=存储的真实写者）；写者当前非 running 同样过防抖后才上报（注册即复查）。
-     * 桶无值不回放（fallback 场景留给 ctx.global.get）；真实事件先到则丢弃回放值。 */
+     * 桶无值不回放（fallback 场景留给 ctx.global.get）；真实事件先到则丢弃回放值。
+     *   注意：回放永远不送兜底值——注册时写者非 running 只是「疑似失效」，要等防抖确认；
+     *   写者无章（注册与值事件都拿不到 writerSid）时兜底同样不触发，章必须由写者无条件
+     *   写基线建立（见 ctx-api §1.5）。 */
     if (scope === 'global') {
-      api.watch = (key, cb, opts) => {
+      api.watch = (key, cb, defaultValue, opts) => {
         const k = String(key == null ? '' : key);
         if (!k || typeof cb !== 'function') throw new Error('ctx.global.watch 需要 key 与回调函数');
+        /* defaultValue 必填（2026-11-29）：第三参不能缺省——写者失效时的兜底策略必须显式表态。
+         * null = 显式「无兜底」（失效事件维持存量值）；undefined 缺省直接报错，
+         * 防止旧三参 watch(key, cb, {debounceMs}) 形态把 opts 误当默认值静默消费。 */
+        if (defaultValue === undefined) {
+          throw new Error("ctx.global.watch 的 defaultValue 必填：无兜底显式传 null，动态兜底传 () => value 函数");
+        }
         let set = globalSubs.get(k);
         if (!set) { set = new Set(); globalSubs.set(k, set); }
         const first = set.size === 0;
         set.add(cb);
+        globalDefault.set(cb, defaultValue);
         if (first && opts && opts.debounceMs !== undefined) {
           const ms = Number(opts.debounceMs);
           if (Number.isFinite(ms) && ms >= 0) globalDebounceMs.set(k, ms);
@@ -351,18 +460,24 @@ function createCore({ emit, clock }) {
         globalReplay.set(cb, k);
         request('contextGet', { scope: 'global', key: k, withMeta: true }).then((meta) => {
           if (ctxRuntime.stopped) return;
-          const m = meta && typeof meta === 'object' && 'v' in meta ? meta : { v: meta, w: null, ws: null };
+          /* withMeta 回执判定：'v' in meta 或 empty 标记。IPC JSON 序列化会剥掉 v:undefined，
+           * 宿主回执 {w,ws} 裸对象时若按值回放会把回执当桶值发给消费者（真 bug）——
+           * empty 标记（executor/sim 显式写入）兜住桶无值形态。 */
+          const isMeta = meta && typeof meta === 'object' && !Array.isArray(meta)
+            && typeof meta.then !== 'function' && ('v' in meta || meta.empty === true);
+          const m = isMeta ? meta : { v: meta, w: null, ws: null };
           if (first && m.w) {
             globalWriter.set(k, { w: m.w, state: m.ws || 'stopped' });
             if (m.ws && m.ws !== 'running') armWriterDebounce(k); // 注册即失效：同样过防抖
           }
           if (!globalReplay.has(cb) || globalReplay.get(cb) !== k) return;
           globalReplay.delete(cb);
-          if (m.v === undefined) return; // 桶无值：不回放
+          if (m.v === undefined || m.empty === true) return; // 桶无值：不回放
           if (!set.has(cb)) return;      // 已 off
           guardedCall(cb, [m.v, null, { key: k, writerSid: m.w || '', namespace: 'production', source: 'replay' }]);
         }).catch(() => globalReplay.delete(cb));
-        return makeOff(set, cb, () => {
+        /* defaultValue 是 cb 级状态：该 cb 退订即删（不等整个 key 空了才回收） */
+        const baseOff = makeOff(set, cb, () => {
           globalReplay.delete(cb);
           if (!set.size) {
             globalSubs.delete(k);
@@ -373,6 +488,15 @@ function createCore({ emit, clock }) {
             emit({ type: 'contextUnsubscribe', scope: 'global', key: k });
           }
         });
+        return () => {
+          const r = baseOff();
+          if (r) {
+            globalDefault.delete(cb);
+            globalDefaulting.delete(cb);
+            globalDefaultVal.delete(cb);
+          }
+          return r;
+        };
       };
     }
     return api;
@@ -586,8 +710,7 @@ function createCore({ emit, clock }) {
       const list = (Array.isArray(entityIds) ? entityIds : [entityIds])
         .map((x) => String(x == null ? '' : x)).filter(Boolean);
       if (!list.length) throw new Error('ctx.watch 需要至少一个实体 id');
-      const rawMs = Number(opts && opts.debounceMs);
-      const debounceMs = opts && opts.debounceMs != null && Number.isFinite(rawMs) && rawMs > 0 ? rawMs : (opts && opts.debounceMs != null ? 0 : 300);
+      const debounceMs = resolveDebounceMs(opts, 300);
       if (!debounceMs) {
         for (const eid of list) ctx.ha.change(eid, cb);
         return;
@@ -596,18 +719,13 @@ function createCore({ emit, clock }) {
       entityDebounce.set(cb, pend);
       const wrapped = (state, prev, eid) => {
         if (ctxRuntime.stopped) return;
-        pend.state = state;
-        pend.prev = prev;
-        pend.eids.add(String(eid || ''));
-        pend.count += 1;
-        if (pend.timer) return; // 窗口已开：只吸收最新事件，计时不到点不回调
-        pend.timer = clk.setTimeout(() => {
-          pend.timer = null;
-          const info = { merged: pend.count, entityIds: [...pend.eids] };
-          pend.count = 0;
-          pend.eids.clear();
-          guardedCall(cb, [pend.state, pend.prev, info]);
-        }, debounceMs);
+        trailingDebounce(pend, debounceMs,
+          () => { pend.state = state; pend.prev = prev; pend.eids.add(String(eid || '')); },
+          () => {
+            const info = { merged: pend.count, entityIds: [...pend.eids] };
+            pend.eids.clear();
+            guardedCall(cb, [pend.state, pend.prev, info]);
+          });
       };
       for (const eid of list) ctx.ha.change(eid, wrapped);
     };
@@ -681,11 +799,15 @@ function createCore({ emit, clock }) {
      * 赋值判定：与旧值 signalEquals 相等 → 静默吞掉（标量严格相等，对象/数组按 JSON
      *   结构比较，与 hold 的 expect 判定同款，结构相同的新对象不会误报"变化"）；
      *   不同 → 更新内部值并同步回调全部 watcher（按注册顺序）。
-     * watch 回调签名 (value, prev, info)，info = { source: 'set' | 'replay' }；
+     * watch 回调签名 (value, prev, info)，info = { source: 'set' | 'replay', merged? }；
      *   返回 off() 取消订阅；同一 ref 可多次 watch。
-     * 注册是否立即通知：默认**不**——ref 由本脚本自己创建，初始值在创建处已知，
-     *   需要"先跑一遍"的消费逻辑请直接读 a.value（或抽成函数手动调一次）；
-     *   opts.immediate = true 可显式打开回放（value=当前值、prev=null、source='replay'）。
+     * opts = { immediate?, debounceMs? }：immediate 打开注册即回放（value=当前值、prev=null、
+     *   source='replay'，不防抖）；debounceMs>0 开启**尾沿防抖合并**（与 ctx.watch 实体防抖
+     *   同口径）——窗口开在首个赋值事件，静默 debounceMs 后取最后一个事件回调，
+     *   info.merged = 窗口内合并的事件数；合并场景 (value, prev) 是最后一个事件的前后值。
+     *   缺省 300ms = 尾沿合并（与实体 ctx.watch 同口径；{debounceMs:0} 显式关闭回逐事件）。
+     *   注意：ref.value 本身始终即时更新（读侧永远最新），防抖只合并回调派发；
+     *   防抖计时走受控定时器（仿真 advance 可推动、off 时清理）。
      * 与 ctx.global.watch 的分工：global.watch 订阅跨脚本共享桶（值变化 + 写者失效
      *   折叠派发，持久化在 data/context.json）；ref 是脚本私有、进程内、重启即失——
      *   只装"只有本脚本读且重启可重算"的运行时状态（存储分层判据的内存档）。
@@ -693,8 +815,16 @@ function createCore({ emit, clock }) {
     ctx.ref = (initial) => {
       let value = initial === undefined ? null : initial;
       const subs = new Set();
+      const debState = new Map(); // watcher 防抖态：cb -> { ms, timer, value, prev, count }（opts.debounceMs>0 才有）
       const notify = (v, prev, info) => {
-        for (const cb of [...subs]) guardedCall(cb, [v, prev, info]);
+        for (const cb of [...subs]) {
+          const p = debState.get(cb);
+          if (!p) { guardedCall(cb, [v, prev, info]); continue; }
+          /* 尾沿防抖合并：value 语义见头注——窗口静默后取最后一个事件（trailingDebounce 共用内核） */
+          trailingDebounce(p, p.ms,
+            () => { p.value = v; p.prev = prev; },
+            () => guardedCall(cb, [p.value, p.prev, { source: 'set', merged: p.count }]));
+        }
       };
       return {
         get value() { return value; },
@@ -704,13 +834,20 @@ function createCore({ emit, clock }) {
           value = nv;
           if (!ctxRuntime.stopped) notify(nv, prev, { source: 'set' });
         },
-        watch(cb, opts) {
+        watch(cb, opts = {}) {
           if (typeof cb !== 'function') throw new Error('ref.watch 需要回调函数');
           subs.add(cb);
+          const ms = resolveDebounceMs(opts, 300);
+          if (ms > 0) debState.set(cb, { ms, timer: null, value: null, prev: null, count: 0 });
           if (opts && opts.immediate && !ctxRuntime.stopped) {
-            guardedCall(cb, [value, null, { source: 'replay' }]);
+            guardedCall(cb, [value, null, { source: 'replay' }]);  // 回放快照不防抖
           }
-          return () => { subs.delete(cb); };
+          return () => {
+            const p = debState.get(cb);
+            if (p && p.timer) clk.clearTimeout(p.timer);
+            debState.delete(cb);
+            subs.delete(cb);
+          };
         },
       };
     };
@@ -806,8 +943,22 @@ function createCore({ emit, clock }) {
     for (const [cb, k] of localReplay) if (k === key) localReplay.delete(cb);
     const cbs = localSubs.get(key);
     if (!cbs || !cbs.size || ctxRuntime.stopped) return;
-    const info = { key, scope: 'local', source: msg.source || 'set' };
-    for (const cb of [...cbs]) guardedCall(cb, [msg.value, msg.prev, info]);
+    for (const cb of [...cbs]) {
+      const ms = localDebounceMs.get(cb) || 0;
+      if (!ms) {
+        guardedCall(cb, [msg.value, msg.prev, { key, scope: 'local', source: msg.source || 'set' }]);
+        continue;
+      }
+      /* 尾沿防抖合并：窗口开在首个事件，静默 ms 后取最后一个事件回调（trailingDebounce 共用内核） */
+      let p = localDebounce.get(cb);
+      if (!p) { p = { timer: null, value: null, prev: null, source: '', count: 0 }; localDebounce.set(cb, p); }
+      trailingDebounce(p, ms,
+        () => { p.value = msg.value; p.prev = msg.prev; p.source = msg.source || 'set'; },
+        () => {
+          const info = { key, scope: 'local', source: p.source, merged: p.count };
+          guardedCall(cb, [p.value, p.prev, info]);
+        });
+    }
   }
 
   function dispatchGlobalChange(msg) {
@@ -825,8 +976,19 @@ function createCore({ emit, clock }) {
       globalWriter.set(key, { w: String(msg.writerSid), state: 'running' });
     }
     const cbs = [...(globalSubs.get(key) || [])];
-    const info = { key, writerSid: msg.writerSid || '', namespace: msg.namespace || '' };
-    for (const cb of cbs) guardedCall(cb, [msg.value, msg.prev, info]);
+    const baseInfo = { key, writerSid: msg.writerSid || '', namespace: msg.namespace || '', ...(msg.baseline ? { baseline: true } : {}) };
+    for (const cb of cbs) {
+      /* 真值写入 → 作废兜底态（写者重启首写/正常值变化共用此路径）：
+       * 清 defaulting + info.defaultCleared=true，业务层只看 value 即可，无需自己维护粘性。
+       * 回放走 watch 注册内的 guardedCall，不经过这里，故回放不会误清兜底。 */
+      let info = baseInfo;
+      if (globalDefaulting.has(cb)) {
+        globalDefaulting.delete(cb);
+        globalDefaultVal.delete(cb);
+        info = { ...baseInfo, defaultCleared: true };
+      }
+      guardedCall(cb, [msg.value, msg.prev, info]);
+    }
   }
 
   /* 写者状态事件（宿主折叠派发）：running → 立即上报并取消防抖；
@@ -916,6 +1078,9 @@ function createCore({ emit, clock }) {
     globalReplay.clear(); // 回放请求即使还在途，stopped 后回调前有 stopped 闸
     localSubs.clear();
     localReplay.clear();
+    for (const p of localDebounce.values()) if (p.timer) clk.clearTimeout(p.timer);
+    localDebounce.clear();
+    localDebounceMs.clear();
     for (const t of writerDebounce.values()) clk.clearTimeout(t);
     writerDebounce.clear();
     globalWriter.clear();

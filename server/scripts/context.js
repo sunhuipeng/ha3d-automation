@@ -85,7 +85,10 @@ function get(scope, scriptId, key, dryRun, fallback) {
   return Object.prototype.hasOwnProperty.call(b, k) ? clone(b[k]) : clone(fallback);
 }
 
-function set(scope, scriptId, key, value, dryRun) {
+/* force（第六参，可选）：启动基线专用——即使值未变也强制 emit change，让兜底中的
+ * 消费者收到「写者已用当前真值重新落盘」的信号，据此作废兜底态。普通脚本 set 不传，
+ * 保持「同值不发」的防刷屏语义（见下方注释）。 */
+function set(scope, scriptId, key, value, dryRun, force) {
   const k = validKey(key);
   if (!k) throw new Error('上下文 key 非法（仅允许字母数字 _ . : -，1–128 位）');
   let copy;
@@ -109,9 +112,10 @@ function set(scope, scriptId, key, value, dryRun) {
       process.emitWarning(`全局上下文单写者约定告警：key=${k} 前写者=${prevW} 本次写入=${sid}`);
     }
     writers[k] = sid;
-    /* 值未变不发：同值重复 set 是脚本常见写法（防抖/心跳），不能刷屏订阅者。 */
-    if (!had || JSON.stringify(prev) !== JSON.stringify(copy)) {
-      changes.emit('change', { scope, namespace: ns, key: k, value: clone(copy), prev, writerSid: sid });
+    /* 值未变不发：同值重复 set 是脚本常见写法（防抖/心跳），不能刷屏订阅者。
+     * force=启动基线例外：写者重启首写同值也要通知一次，供消费者作废兜底态。 */
+    if (force || !had || JSON.stringify(prev) !== JSON.stringify(copy)) {
+      changes.emit('change', { scope, namespace: ns, key: k, value: clone(copy), prev, writerSid: sid, baseline: !!force });
     }
   }
 

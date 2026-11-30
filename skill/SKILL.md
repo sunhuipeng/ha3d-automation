@@ -269,7 +269,7 @@ grep -rn "nowSod\|ctx.after" skill/.cache --include=script.js | head -20   # 时
 
 逐一核对实体真实存在（`automation_list_entities` / `automation_get_state`），**禁止凭空猜测 entity_id**；影子验证时再核一次实际取值。
 
-同时确认续跑语义：服务重启/重跑时先拉取 HA 当前值作为基线，不能当从零开始。
+同时确认续跑语义：服务重启/重跑时先拉取 HA 当前值作为基线，不能当从零开始。**对于要写 `ctx.global` 键的脚本，基线值按"真实值优先、默认值兜底"两级策略确定**（详见第 3 步硬规则第 6 条）：能根据当前 HA 各项状态数值按业务判据算出真实值的，必须算出真实值再写；确实算不出（依赖实体 unavailable/缺失、判据需要时间窗确认而启动瞬间无观测）的，才退而用一个安全默认值写。**绝不把"全局历史值"原样当当前真值写回**——历史值是上次退出时的快照，重启期间设备状态可能已变。设计时把"基线值怎么算"作为实体核对的一部分列进需求确认表。
 
 ## 第 2 步：对话内需求流程图共创与确认（写码前门禁）
 
@@ -281,7 +281,7 @@ grep -rn "nowSod\|ctx.after" skill/.cache --include=script.js | head -20   # 时
 
 - **读脚本 / flow**：先读 `skill/.cache/<scriptId>/v<n>/script.js`、`flow.json`、`meta.json`；用户说"刚改过"或缓存版本明显旧时先 `--force` 同步。用户只给截图时，用图片查看工具逐节点识别 label / type / edge，识别不清的列出来问，**不脑补**。
 - **读实体**：用 `automation_list_entities` / `automation_get_state` / `automation_get_history` 核对 entity_id、当前值、变化特征（如功率 PWM 周期、状态枚举大小写）。**禁止凭空写 entity_id**。
-- **读需求**：把阈值、持续时间、通道、**每个状态变量的存储层（全局 / 本地 / 内存 / HA 实体）**与全局 key 值形态、HA 动作逐条落成可验证参数；"大于/小于/等于"的边界、断线 / unavailable 口径、重启基线都要问清或写明默认。**涉及"持续 N 秒"时，必须把"窗口内条件翻转即清零、重新满足从 0 计、到点复核"作为确认项列出；若回落也要防抖，必须单独确认 `unsatisfyMs`，否则默认不满足立即回落**，不能只写"持续 N 秒"四个字。
+- **读需求**：把阈值、持续时间、通道、**每个状态变量的存储层（全局 / 本地 / 内存 / HA 实体）**与全局 key 值形态、HA 动作逐条落成可验证参数；"大于/小于/等于"的边界、断线 / unavailable 口径、重启基线都要问清或写明默认。**凡是写 `ctx.global` 的脚本，"启动基线值怎么算"必须单独确认**：哪些实体能算出真值、按什么判据算、算不出时安全默认值取多少（按业务安全侧），写进确认表；别留到编码时拍脑袋用历史值。**涉及"持续 N 秒"时，必须把"窗口内条件翻转即清零、重新满足从 0 计、到点复核"作为确认项列出；若回落也要防抖，必须单独确认 `unsatisfyMs`，否则默认不满足立即回落**，不能只写"持续 N 秒"四个字。
 
 ### 2.2 设计稿呈现：按情况画图（不是交付物，也不强求每次都画）
 
@@ -390,14 +390,18 @@ grep -rn "nowSod\|ctx.after" skill/.cache --include=script.js | head -20   # 时
    - **重置粒度**：以**期待结果（expect 投影）翻转**为准，不是实体任意数值抖动都重置。像 PWM 功率这种周期内反复波动的场景，只要判据（如"功率和 >800W"）仍成立就不重置；若按任何数值变化都重置，则永远无法确认持续时长。
    - `ctx.every` 只用于固定频率兜底/清理，**不用于"持续 N 秒"判定**；手写时 `ctx.after` 返回的 id 必须保存，重排或中断前先 `ctx.cancel(id)`。
 5. **防自发自收**：用 `expected` 表记录自己期望的实体值，在 watch 回调里过滤自己引起的 变化。
-6. **启动先拉当前值基线**（`ctx.ha.num/state`），续跑语义成立。**凡是负责写 `ctx.global` 键的脚本（该键的事实源/权威写者），启动段必须无条件 `await ctx.global.set(key, state)` 写一次基线**：即使全局键已有历史值、即使值与内存默认相同，也禁止用 `if (!hasSeed)` / `if (state !== next)` 这类幂等判断跳过——写者章（`writers[key]`）只在 `set` 时落盘，跳过写 = 不建章 = 消费方 `ctx.global.watch` 的写者状态折叠通道（`info.type='writerState'`）永远收不到失效事件；同值 `set` 只盖章、不发 change，不会误触发订阅者。真实踩坑：m7orioe9 v1 的 `if(!hasSeed)` 导致重启复用历史值时写者章永久缺失。详见 `references/ctx-api.md` §1.5 踩坑：写者脚本必须无条件写启动基线。
+6. **启动先拉当前值基线**（`ctx.ha.num/state`），续跑语义成立。基线取值必须遵守**"真实值优先、默认值兜底"两级策略**：
+   - **第一级（优先）**：能根据当前 HA 各项状态数值、按脚本业务判据**现算出真实值**的，必须先读实体（`ctx.ha.num/state`）算出当前真值，拿这个真值写基线——让全局上下文在启动这一刻就反映真实世界，而不是上次退出时的快照。典型：读 `input_number` 当前值、读若干功率传感器求和后按阈值判 true/false。
+   - **第二级（兜底）**：确实算不出真值（依赖实体 `unavailable`/`unknown`/缺失、判据依赖时间窗确认而启动瞬间无观测样本、HA 刚重启值未就绪）时，才退而用一个**安全默认值**（按业务的安全侧定，如规避类取"保守 true"）写入，并在日志里写明"基线取默认值＋原因"。
+   - **禁止**：把 `ctx.global.get(key)` 读到的**历史值原样当当前真值写回**（`state = await ctx.global.get(key) ?? false` 这种写法）——历史值可能已过期，重启期间设备状态可能已变；它最多只能作为"算不出真值时的参考输入之一"，不能替代现场重算。
+   - **无论取到哪一级的值，启动段都必须无条件 `await ctx.global.set(key, state)` 写一次**：即使全局键已有历史值、即使值与内存默认相同，也禁止用 `if (!hasSeed)` / `if (state !== next)` 这类幂等判断跳过——写者章（`writers[key]`）只在 `set` 时落盘，跳过写 = 不建章 = 消费方 `ctx.global.watch` 的写者状态折叠通道（`info.type='writerState'`）永远收不到失效事件；同值 `set` 只盖章、不发 change，不会误触发订阅者（唯一例外：启动首写强制发 change、带 `info.baseline=true`）。**框架已让写者启动首写强制发一次 `contextChange`（`info.baseline=true`，同值也发），供兜底中的消费方作废兜底态**——所以无条件写基线同时是"建章"与"作废依赖方兜底"两件事的锚点。真实踩坑：m7orioe9 v1 的 `if(!hasSeed)` 导致重启复用历史值时写者章永久缺失。详见 `references/ctx-api.md` §1.5。
 7. **防重入用 `ctx.lock`**（忙跳过不排队）。
 8. **禁止无限/无界循环**（`while(true)`、无退出条件的 `while`/`for` 等）：inline 单进程模式下同步循环会阻塞其他所有脚本。等待一律异步让出：长驻用 `await ctx.keepAlive()`，延时用 `await ctx.sleep(ms)` / `ctx.after`，周期兜底用 `ctx.every`（回调里检查 `ctx.stopped` 让步）。
 9. **断线保守分支**：用 `ctx.invalid(v)` 统一判无效（`null`/`''`/`unavailable`/`unknown`/`none`/`NaN`，见 `ctx-api.md`），不要再各自抄 `INVALID` 数组。数字值直接 `await ctx.ha.num(eid, fallback)`——传 `null` 表示读不到就跳过、传安全数值表示读不到继续；**别用 `ctx.num`（非数字一律吞成 0）表达"读不到"**。`ctx.ha.state` 原样返回字符串，由脚本自己判有效性。判据读到无效值时按业务选保守策略（跳过 / 保持上次事实 / 写安全值），不能拿无效值推进计时或触发动作。
 10. **禁用清单**：`require`/`import`/`process`/`fetch`/`eval`/`fs.*`/`.constructor` 等——完整清单见 `references/ctx-api.md` §0.1，提交时 AST 校验会拦。
 11. `scriptId`：`/^[a-z0-9_-]+$/i`，业务语义命名；`nodeId` 用 `n_xxx`。
 12. **版本模型**：影子 = 可反复修改的工作副本（重新提交**原地覆盖**，版本号不变、revision+1）；正式版 = 内容不可变；归档 = 历史（分曾上线 / 试错废弃）。**正式与影子可各运行一个实例并行（互不影响：影子设备写只记日志、上下文写影子桶；正式写正式桶）；发布后收敛为只剩一个正式实例**。改正式内容只能提交新影子再发布，回滚走 `automation_rollback`（也产生新影子版本）。版本号只增不减。
-13. **依赖其他脚本**：不写配置式 `dependsOn`。脚本开头用 `await ctx.task.require('depId', { timeout })` 等依赖的**正式实例**就绪；**订阅类状态监控已删除**（`ctx.task.watch` 不存在），依赖健康统一走 `ctx.global.watch` 写者折叠通道（`info.type='writerState'`，`{debounceMs}` 防抖内建）；读侧不隔离——影子实例在跑不算就绪，接口返回 `mode` 恒为 `production`。全局上下文同样读不隔离（`ctx.global.get/watch` 统一读 `production`）、写仍隔离（`ctx.global.set` 按调用者模式落桶）。依赖不健康时由脚本自己的判据短路写操作。一次只维护一个脚本，发布后其他脚本自然读到值。接口细节见 `references/ctx-api.md`。
+13. **依赖其他脚本**：不写配置式 `dependsOn`。脚本开头用 `await ctx.task.require('depId', { timeout })` 等依赖的**正式实例**就绪；**订阅类状态监控已删除**（`ctx.task.watch` 不存在），依赖健康统一走 `ctx.global.watch` 写者折叠通道（`info.type='writerState'`，`{debounceMs}` 防抖内建；第三参 `defaultValue` **必填**，值/函数/`null`）。**框架维护订阅级兜底状态机，业务层只消费回调的 `value`、不再自己写 `forcedByDep` 粘性判断**：失效确认 → 送兜底值（`usingDefault=true`）；依赖恢复但未写真值 → **继续送兜底值、不绕过兜底**；写者写入真值（含启动基线同值 set）→ 送真值 + `info.defaultCleared=true` 作废兜底；再次失效 → 再次兜底。回放不进也不清兜底。读侧不隔离——影子实例在跑不算就绪，接口返回 `mode` 恒为 `production`。全局上下文同样读不隔离（`ctx.global.get/watch` 统一读 `production`）、写仍隔离（`ctx.global.set` 按调用者模式落桶）。依赖不健康时由脚本自己的判据短路写操作。一次只维护一个脚本，发布后其他脚本自然读到值。接口细节见 `references/ctx-api.md` §1.3。
 14. **运行时拓扑是观测出来的，不是写出来的**：平台自动在 executor 真实拦截点记录脚本读/订阅的实体（`getState`/`subscribe`）、调用的 HA 服务（`callService`）、读取/订阅的上下文（`contextGet` / `contextSubscribe`）、写入的上下文（`contextSet`），按 `scriptId + 通道 + 版本` 分组存**纯内存**（不落盘，服务重启后从零重新观测，运行中脚本恢复实例时会秒级重建），换版本自动重置，前端详情页展示。**脚本里不要写任何拓扑声明字段/接口**——不手写依赖清单，不从上下文读拓扑。数据只在脚本真实跑过后逐步完整，未触发的分支不会出现；影子模式下 `ctx.write` 在脚本层被拦、动作函数不执行，所以"修改实体"观测不到是预期，读实体、上下文读取与写入照常记录。要查拓扑用 `GET /api/script/:id/topology`，不要静态猜。
 15. **状态存哪里按消费者分层，不按重要性**：跨脚本共享（别的脚本要读/写）的事实/裁决结果 → `ctx.global`；只有本脚本读但重启后要恢复的 → `ctx.local`（**可配 `ctx.local.watch(key, cb)` 做脚本内闭环的状态驱动重评，默认回放、同值不触发、无写者章/防抖**；本脚本写、本脚本读、要跨重启的状态优先用它，别手写"set 完再手动调一次评估"）；只有本脚本读、重启可重算的纯过程变化 → **脚本内普通变量或 `ctx.ref`**（计时起点、`expected` 表、事件驱动的状态翻转等，不要为了"持久化"滥用上下文）；人要改/人要看的配置 → HA `input_*` 实体，**不进上下文**。影子写入隔离、global 读取统一读正式桶，别依赖"影子写后自己读回"（local 读的是自己的 shadow 桶）。详细判据与例子见 `references/ctx-api.md` §1.1 先选存储层与 §1.6 watch 家族对比表。
 
