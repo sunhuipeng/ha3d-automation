@@ -28,7 +28,7 @@
 
 ## 2. 前置条件
 
-1. 服务在线：`curl http://localhost:8100/api/health`；本地只能用 `npm run start:dev` 起，禁止 `npm start` / `node server/index.js`。
+1. 服务在线：`curl http://localhost:8100/api/health`；本地只能用 `npm run dev:local` 起（一键后端 8100 + 前端 5176，自带 HA3D_DEV_MODE=true 开发模式；普通启动用 `npm run dev`）。
 2. **目标脚本得有影子版本**：正式版内容不可变，不能直接拿正式版进仿真。复制方式：
    ```bash
    # 用原来的 script/flow/icon/kind 提交一个影子新版本（v3 → v4）
