@@ -17,17 +17,23 @@ ensureDataDir();
 /* 运行状态不再写 meta.json（2026-11-26）：running/paused/error 由 executor 内存判定，
  * 重启恢复意图清单在 data/runtime/desired-running.json（run-state），启动无需自愈。 */
 
-/* 运行时日志定时清理：孤儿日志删除 + 超限截断（单文件 >2MB 保留尾部 512KB）。
- * 启动时跑一次，之后每 6 小时一次；unref 不阻止进程退出。 */
+/* 运行时日志清理分两条线（unref 不阻止进程退出）：
+ *   ① 旧行清理（6 小时一次）：只删超过 3 天的日志行，最近 2~3 天完整保留；体积上限仅兜底；
+ *   ② 孤儿兜底（7 天一次）：版本目录已不存在的残留日志。主路径 publish / removeVersion
+ *      已同步删日志，这里只防手工改盘/旧版本遗留，不必频繁扫。
+ * 启动时跑一次全量（含孤儿），升级后立刻清掉历史残留。 */
 {
-  const clean = () => {
+  const CLEAN_TRUNCATE_MS = 6 * 3600 * 1000;
+  const CLEAN_ORPHANS_MS = 7 * 24 * 3600 * 1000;
+  const clean = ({ orphans }, label) => {
     try {
-      const { truncated, removed } = runtime.store.cleanupRuntimeLogs();
-      if (truncated || removed) console.log(`[runtime-log] 清理完成：截断 ${truncated} 个，删除孤儿 ${removed} 个`);
-    } catch (e) { console.error('[runtime-log] 清理失败：', e.message); }
+      const { truncated, removed } = runtime.store.cleanupRuntimeLogs({ orphans });
+      if (truncated || removed) console.log(`[runtime-log] ${label}：截断 ${truncated} 个，删除孤儿 ${removed} 个`);
+    } catch (e) { console.error(`[runtime-log] ${label}失败：`, e.message); }
   };
-  clean();
-  setInterval(clean, 6 * 3600 * 1000).unref();
+  clean({ orphans: true }, '启动清理');
+  setInterval(() => clean({ orphans: false }, '截断'), CLEAN_TRUNCATE_MS).unref();
+  setInterval(() => clean({ orphans: true }, '孤儿兜底'), CLEAN_ORPHANS_MS).unref();
 }
 
 const app = express();

@@ -28,7 +28,7 @@ test('broadcastRefresh 不带 extra 时保持原行为（前端重拉当前打�
   }
 });
 
-test('提交/回滚广播带目标版本，前端可切到刚提交的影子版本', () => {
+test('提交/复制广播带目标版本，前端可切到刚提交的影子版本', () => {
   const seen = capture(() => executor.broadcastRefresh(['scripts', 'script'], { scriptId: 'audr76je', version: 2, ts: 1 }));
   assert.deepEqual(seen.map((p) => p.what), ['scripts', 'script']);
   for (const p of seen) {

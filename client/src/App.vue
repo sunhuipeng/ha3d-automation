@@ -61,6 +61,9 @@ function channelText(ch) { return CHANNEL_TEXT[ch] || ch || '未知'; }
 /* 影子 + 正式并存才提供 diff（升级后的典型状态：正式 vN → 影子 vM） */
 const canDiff = computed(() => scripts.shadowVersion != null && scripts.productionVersion != null);
 
+/* 是否已有影子：有影子时不能从正式/归档复制（影子本就可原地改），复制按钮据此隐藏 */
+const hasShadow = computed(() => scripts.shadowVersion != null);
+
 /* 状态徽标文案（运行状态由 executor 内存合成，无 draft；switching 是切模式的瞬态） */
 const STATUS_TEXT = {
   stopped: '已停止', running: '运行中', paused: '已暂停', error: '异常', timeout: '超时', switching: '切换中',
@@ -222,17 +225,17 @@ async function removeVersion(version) {
   finally { actionBusy.value = false; }
 }
 
-/* 回滚：读历史版本原文 → 提交为新的影子版本（不自动上线） */
-async function rollbackTo(version) {
+/* 复制为影子：仅无影子时可用，从任意正式/归档版本复制出新影子（版本号+1，不自动上线） */
+async function copyToShadow(version) {
   if (actionBusy.value) return;
   const ok = await askConfirm({
-    title: '回滚到 v' + version,
-    message: '将读取 v' + version + ' 的脚本与流程原文，提交为一个【新的影子版本】（版本号继续递增，不会自动上线）。\n\n之后请先启动影子验证，确认无误再发布为正式版本。',
-    confirmText: '创建回滚版本',
+    title: '复制为影子版本',
+    message: '将 v' + version + ' 的脚本与流程原文复制为一个【新的影子版本】（版本号递增，不会自动上线）。\n\n当前没有影子版本，复制后请先启动影子验证，确认无误再发布为正式版本。',
+    confirmText: '复制为新影子',
   });
   if (!ok) return;
   actionBusy.value = true;
-  try { await scripts.rollback(scripts.current.id, version); }
+  try { await scripts.copyToShadow(scripts.current.id, version); }
   catch (e) { notify(e.message); }
   finally { actionBusy.value = false; }
 }
@@ -388,9 +391,9 @@ async function rollbackTo(version) {
                   {{ runningOf(v).verifyMode === 'simulate' ? '仿真中' : '运行中' }}
                 </span>
                 <span v-if="!runningOf(v)" class="vb-status" :class="versionStatus(v).cls">{{ versionStatus(v).text }}</span>
-                <button v-if="v.channel === 'archive' && v.archivedKind === 'published'" class="vb-rb"
-                  :disabled="actionBusy" title="回滚到此版本（内容作为新影子版本提交，不会自动上线）"
-                  @click.stop="rollbackTo(v.version)">↶</button>
+                <button v-if="!hasShadow && v.channel !== 'shadow'" class="vb-cp"
+                  :disabled="actionBusy" title="复制此版本为新的影子版本（版本号递增，不会自动上线；仅当前无影子时可用）"
+                  @click.stop="copyToShadow(v.version)">⧉</button>
                 <button v-if="v.channel === 'archive'" class="vb-del" :disabled="actionBusy"
                   title="清理此归档版本" @click.stop="removeVersion(v.version)">×</button>
               </div>
@@ -400,7 +403,7 @@ async function rollbackTo(version) {
           <div class="mode-note" :class="currentChannel === 'production' ? 'live' : 'shadow'">
             <template v-if="currentChannel === 'production'">● 正式版本：{{ app.devMode ? '开发模式下脚本 HA 写只记日志不下发（验证用），不接管设备' : '按其脚本定义真实下发 HA 控制' }}；内容不可变，要改必须提交新影子再发布</template>
             <template v-else-if="currentChannel === 'shadow'">● 影子版本：写操作只记日志、不下发（读操作正常）。这是可反复修改的工作副本——重新提交会原地覆盖本版本（版本号不变、改版次数+1），改完需重新启动才生效</template>
-            <template v-else>● 归档版本：历史版本，不可修改；「曾上线」的可一键回滚为新影子版本</template>
+            <template v-else>● 归档版本：历史版本，不可修改；当前无影子时，可从任意正式/归档版本复制出新影子（版本条上的 ⧉ 按钮）</template>
           </div>
           <!-- 仿真提示条：与影子提示并列，强调「世界是虚拟的、结果不能直接当上线依据」 -->
           <div v-if="verifyMode === 'simulate'" class="mode-note sim">

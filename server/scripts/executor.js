@@ -882,12 +882,10 @@ function submitScript(id, opts = {}) {
   return store.submit(id, opts);
 }
 
-/* 回滚 = 读历史版本源码提交为新影子。若被回滚的旧影子仍在跑（会被归档），先停——
- * 与 submitScript 的停止逻辑对齐，避免"归档版本继续运行 + 占住影子槽位"。 */
-function rollback(id, fromVersion) {
-  const sid = String(id || '');
-  if (store.safeId(sid)) stopRunningShadow(sid, '回滚提交');
-  return store.rollback(id, fromVersion);
+/* 复制正式/归档版本为新影子：store 层硬守卫"仅无影子时可复制"，因此不存在
+ * 需要停的影子实例（有影子就被拒绝了）；正式实例不受影响——只新建影子版本。 */
+function copyToShadow(id, fromVersion) {
+  return store.copyToShadow(id, fromVersion);
 }
 
 /* 发布影子版本为正式版本。旧正式自动归档（store.publish 内完成）。
@@ -1216,7 +1214,7 @@ const {
 
 module.exports = {
   start, stop, stopAll, restore, isRunning, runningVersion, runningVersions, runningList, onStateChange,
-  acquireAction, releaseAction, submitScript, rollback, publish, removeVersion, removeScript, trigger,
+  acquireAction, releaseAction, submitScript, copyToShadow, publish, removeVersion, removeScript, trigger,
   onHaReady, onHaOffline, haStatus, writeAllowed, broadcastRefresh,
   versionRuntimeStatus, scriptRuntimeStatus, statusSummary,
   switchVerifyMode, simInject, simAdvance, simRunSteps, simSnapshot, simClose,

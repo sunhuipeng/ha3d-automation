@@ -237,12 +237,13 @@ function buildTools(server, ctx) {
       icon: z.string().optional().describe('脚本图标：**新脚本首次提交必须提供**（后续迭代可省略，自动继承上一版）。完整 <svg>…</svg> 源码字符串（≤8KB，viewBox 0 0 64 64），线条风格 stroke="currentColor"，颜色随前端主题；按业务画隐喻图形（热水器=水滴+波纹、空调=出风、夜灯=月亮等），绘制规范见 skill references/file-specs.md §icon'),
       runnerTimeoutMs: z.number().optional().describe('脚本级运行超时（毫秒，1000–86400000）。一次性脚本含长延时（如吸氧 30 分钟）时避免全局 runnerTimeoutMs 误杀；不传则继承上一版 / 跟随全局'),
       restartable: z.boolean().optional().describe('可重入触发（对齐 HA script mode:restart）：重复触发时先停旧实例再启新实例，用于「再点一次即取消」的长任务；不传继承上一版'),
+      baseSha256: z.string().optional().describe('乐观锁（大修改必带）：提交方声明自己基于哪个 sha256 的影子内容做的修改。先 automation_get_script_status 读最新 script 正文与 meta.sha256，把该值带上；影子已被前端解锁编辑或其他会话改过时会拒绝提交并提示重新拉取，防止陈旧缓存覆盖新内容'),
     },
-    async ({ scriptId, name, script, flow, channel, description, newVersion, hostMode, icon, kind, runnerTimeoutMs, restartable }) => {
+    async ({ scriptId, name, script, flow, channel, description, newVersion, hostMode, icon, kind, runnerTimeoutMs, restartable, baseSha256 }) => {
       /* dryRun / longRunning 旧参数已从 schema 移除：语义分别由 channel / kind 派生 */
       const err = validateScript(script);
       if (err) return fail('脚本静态校验未通过：' + err);
-      const rec = executor.submitScript(scriptId, { name, script, flow, channel, description, newVersion, hostMode, icon, kind, runnerTimeoutMs, restartable });
+      const rec = executor.submitScript(scriptId, { name, script, flow, channel, description, newVersion, hostMode, icon, kind, runnerTimeoutMs, restartable, baseSha256 });
       /* 让前端重拉列表与该脚本详情：正文/流程图/版本/日志立即刷新为最新。
        * 刷新维度统一走 executor.broadcastRefresh（不再广播无人消费的 what:'flows'）。 */
       executor.broadcastRefresh(['scripts', 'script'], { scriptId: rec.id, version: rec.version });
@@ -327,21 +328,20 @@ function buildTools(server, ctx) {
   );
 
   server.tool(
-    'automation_rollback',
-    '回滚到历史版本：读取该版本的 script.js/flow.json 原文，作为一个**新版本（影子）**提交（版本号继续递增，内容与老版本一致）。不自动发布——回滚同样要先影子验证再显式 publish。正式版与归档版内容不可变，因此读到的就是当初上线的原文。需 confirmed:true。',
+    'automation_copy_to_shadow',
+    '复制为影子：仅当脚本**没有影子版本**时，才可从任意一个正式版或归档版复制出一份新影子（版本号继续递增，script.js/flow.json 原文一致）。有影子时直接拒绝——影子本就是可原地改的工作副本。fromVersion 可指定任意正式/归档版本（不限当前正式版）。不自动发布、不自动启动，验证后仍需显式 publish。需 confirmed:true。',
     {
       scriptId: z.string().describe('脚本 id'),
-      fromVersion: z.number().int().positive().describe('要回滚到的历史版本号（正式或归档版本）'),
+      fromVersion: z.number().int().positive().describe('要复制的版本号（任意一个正式版或归档版）'),
       confirmed: z.literal(true).describe('必须显式确认为 true'),
     },
     async ({ scriptId, fromVersion }) => {
-      /* 走 executor.rollback：被回滚归档的影子若在跑会先停（与提交语义对齐，不占影子槽位） */
-      const rec = executor.rollback(scriptId, fromVersion);
+      const rec = executor.copyToShadow(scriptId, fromVersion);
       executor.broadcastRefresh(['scripts', 'script'], { scriptId: rec.id, version: rec.version });
       return text(JSON.stringify({
         ok: true, id: rec.id, version: rec.version, fromVersion: rec.fromVersion,
         fromChannel: rec.fromChannel, description: rec.meta.description,
-        note: `已把 v${rec.fromVersion} 的内容提交为影子版本 v${rec.version}（只记日志不下发设备）；验证后 publish 才会上线。`,
+        note: `已从 ${rec.fromChannel === 'production' ? '正式' : '归档'}版 v${rec.fromVersion} 复制出影子版本 v${rec.version}（只记日志不下发设备）；验证后 publish 才会上线。`,
       }, null, 2));
     }
   );

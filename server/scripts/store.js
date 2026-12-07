@@ -260,7 +260,7 @@ function validateFlow(flow) {
  * 通道不变式：影子至多 1 个（覆盖不再产生第二个）；推送新影子时旧影子归档。
  * 版本内容不可变只针对 production / archive —— 由 publish 之后 shadow 已空 + 
  * 覆盖仅命中 shadow 来保证。 */
-function submit(id, { name, script, flow, description, channel, newVersion, hostMode, icon, kind, runnerTimeoutMs, restartable }) {
+function submit(id, { name, script, flow, description, channel, newVersion, hostMode, icon, kind, runnerTimeoutMs, restartable, baseSha256 }) {
   /* dryRun / longRunning 旧参数不再接收：语义分别由 channel / kind 派生，
    * 兼容层"接收即丢弃"只会给调用方"已生效"的错觉（审计 D5）。 */
   const sid = id ? safeId(id) : newScriptId();
@@ -298,6 +298,20 @@ function submit(id, { name, script, flow, description, channel, newVersion, host
   const version = overwrite ? currentShadow : (vs.length ? vs[vs.length - 1] + 1 : 1);
   const ch = overwrite ? 'shadow' : (explicitCh || 'shadow');
   const prevMeta = overwrite ? (readJson(path.join(versionDir(sid, version), 'meta.json'), null) || {}) : null;
+  /* 乐观锁（可选，防陈旧缓存覆盖）：提交方声明"我基于哪个 sha256 的影子做的修改"。
+   * 前端解锁编辑/其他 MCP 会话都可能改过影子；长时间未同步缓存的提交方一旦声明了
+   * 旧 sha256，在此拒绝而不是悄悄覆盖。同步在 store.submit 单线程内完成，无竞态窗口。
+   *  - 覆盖影子时：声明值 ≠ 影子当前 meta.sha256 → 拒绝，提示重新拉取最新内容；
+   *  - 声明了但当前没有影子（影子可能已发布/被清理）→ 同样拒绝，先 get_script_status 确认。 */
+  if (baseSha256 != null) {
+    const declared = String(baseSha256);
+    if (!overwrite) {
+      throw new Error(`baseSha256 校验失败：当前没有影子版本（可能已发布或被清理）。请先 get_script_status 确认最新状态后再提交`);
+    }
+    if (prevMeta.sha256 && prevMeta.sha256 !== declared) {
+      throw new Error(`影子版本 v${version} 已被其他途径修改（当前 sha256=${prevMeta.sha256}，提交方声明 ${declared}）：你的内容可能基于陈旧缓存，请先重新拉取最新脚本内容并合并修改后再提交`);
+    }
+  }
   /* hostMode 继承源：覆盖影子时是该影子自身；新开版本号时是最近一版（任意 channel）——
    * 保证“影子 → 发布 → 再开新影子”的迭代链不丢宿主配置。 */
   const inheritMeta = prevMeta
@@ -399,6 +413,11 @@ function publish(id, version) {
    * 不再写 publishedAt / status（运行状态由运行时维护）。 */
   targetMeta.updatedAt = new Date().toISOString();
   writeJson(path.join(versionDir(sid, targetV), 'meta.json'), targetMeta);
+  /* 发布即清影子期残留：同一版本号在发布前是影子，可能跑过 follow 影子与 simulate 仿真，
+   * 三份日志（运行日志 / 仿真日志 / 仿真崩溃快照）都挂在这个版本下。转正式后必须从干净
+   * 记录开始，否则正式日志里混着「影子·拦截写操作」和仿真条目，事后分不清哪次是真下发。
+   * 旧正式版本转归档后其日志保留，等该归档版本被删除时再一并清掉。 */
+  removeVersionLogs(sid, targetV);
   return { version: targetV, previousProduction: oldProd != null && oldProd !== targetV ? oldProd : null, meta: get(sid, targetV).meta };
 }
 
@@ -421,26 +440,37 @@ function removeVersion(id, version) {
   /* 运行守卫不在这里做：运行真相在 executor 内存（running map），
    * executor.removeVersion 已先行拦截 */
   fs.rmSync(dir, { recursive: true, force: true });
-  try { fs.rmSync(logFile(sid, v), { force: true }); } catch (e) {}
+  removeVersionLogs(sid, v);
   return { scriptId: sid, version: v, removed: true };
 }
 
-/* 回滚：把历史版本的内容读出来，作为**新版本**（shadow）提交。
- * 版本号继续递增、不改动通道 —— 是否上线仍要显式 publish（保留"回滚也要走影子验证"的门禁）。
- * 因为 production/archive 内容不可变，读到的就是当初上线的原文，不存在"回滚后内容漂移"。 */
-function rollback(id, fromVersion) {
+/* 复制正式/归档版本为新影子：读历史原文另开版本号。
+ * 硬守卫"仅当没有影子时才能复制"（用户口径：线上没有影子版本时，才可从正式或归档复制一份影子，版本号+1）。
+ * 有影子时直接拒绝（影子本就是可原地改的工作副本，无需再复制；避免多影子/覆盖歧义）。
+ * 主要给"影子已发布掉、想基于某个历史版本重新起一版影子"的场景用；不自动发布。
+ * source 必须是 production 或 archive（含 published/discarded），内容原样复制。 */
+function copyToShadow(id, fromVersion) {
   const sid = safeId(id);
   if (!sid) throw new Error('脚本 id 非法');
+  normalizeChannels(sid);
+  const currentShadow = versionOfChannel(sid, 'shadow');
+  if (currentShadow != null) {
+    throw new Error(`当前已有影子版本 v${currentShadow}：有影子时不能复制，请直接修改该影子，或发布/清理后再复制`);
+  }
   const v = Number(fromVersion);
-  if (!Number.isInteger(v) || v < 1) throw new Error('回滚源版本号非法');
+  if (!Number.isInteger(v) || v < 1) throw new Error('复制源版本号非法');
   const src = get(sid, v);
-  if (!src) throw new Error('回滚源版本不存在：v' + v);
+  if (!src) throw new Error('复制源版本不存在：v' + v);
   const fromCh = channelOf(src.meta);
-  if (fromCh === 'shadow') throw new Error('回滚源是当前影子版本（v' + v + '）：直接重新提交即可覆盖，无需回滚');
+  if (fromCh === 'shadow') throw new Error('复制源不能是当前影子版本（v' + v + '）');
   const rec = submit(sid, {
     name: src.meta.name, script: src.script, flow: src.flow,
     kind: kindOf(src.meta),
-    description: `回滚自 v${v}${fromCh === 'production' ? '（原正式版）' : '（历史归档版）'}`,
+    hostMode: src.meta.hostMode,
+    runnerTimeoutMs: src.meta.runnerTimeoutMs,
+    restartable: src.meta.restartable,
+    icon: src.meta.icon,
+    description: `复制自 v${v}（${fromCh === 'production' ? '正式版' : '历史归档版'}）`,
     newVersion: true,
   });
   return { ...rec, fromVersion: v, fromChannel: fromCh };
@@ -462,6 +492,19 @@ function simLogFile(id, version) { return path.join(DATA, 'runtime', String(id),
 /* 仿真崩溃只读快照（§5.2）：worker 崩溃/脚本异常终止前同步落盘，供事后只看不改。
  * 每次重新进入仿真时清掉，避免读到上一次的陈旧现场。 */
 function simCrashFile(id, version) { return path.join(DATA, 'runtime', String(id), 'v' + Number(version) + '.sim.crash.json'); }
+
+/* 删除某版本在 runtime 下的全部日志产物（三件套，统一出口防漏）：
+ *   v<n>.log              运行日志（影子期写操作拦截记录也在这里）
+ *   v<n>.sim.log          仿真日志
+ *   v<n>.sim.crash.json   仿真崩溃快照
+ * 调用方：publish（清影子期残留）/ removeVersion（删归档版本）/ cleanupRuntimeLogs（孤儿兜底）。
+ * 行级安全：id 与 version 必须已校验，非法值直接跳过，不拼进路径。 */
+function removeVersionLogs(id, version) {
+  if (!safeId(id) || !Number.isInteger(version) || version < 1) return;
+  for (const file of [logFile(id, version), simLogFile(id, version), simCrashFile(id, version)]) {
+    try { fs.rmSync(file, { force: true }); } catch (e) { /* 日志清理失败不影响主流程 */ }
+  }
+}
 
 /* 崩溃快照的实际写入在 worker 侧（worker-runner 的 writeCrashSnapshot，脚本异常终止前同步落盘）；
  * 主进程只负责 readSimCrash / clearSimCrash 的读取与清理。 */
@@ -595,29 +638,47 @@ function appendSimLog(id, version, entry) {
   simLog.appendLine(simLogFile(id, version), entry);
 }
 
-/* 运行时日志定时清理（data/runtime/<id>/v<n>.log 为 JSON 行追加文件，天然只增不减）：
- * ① 超限截断：> MAX_LOG_BYTES 保留尾部 KEEP_BYTES（长驻脚本高频日志防无限膨胀）；
- * ② 孤儿删除：对应 data/scripts/<id>/v<n> 版本目录已不存在（版本被删/归档清理）→ 删日志；
+/* 运行时日志定时清理（data/runtime/<id>/ 下 v<n>.log / v<n>.sim.log / v<n>.sim.crash.json）：
+ * ① 按时间清理旧行：JSON 行日志只删超过 RETENTION_MS 的条目，最近 2~3 天完整保留；
+ *    体积上限仅作兜底安全阀（极端高频日志时保留尾部），不按大小直接砍掉近期记录；
+ *    崩溃快照是小 JSON，不参与行级清理。
+ * ② 孤儿删除：对应 data/scripts/<id>/v<n> 版本目录已不存在（版本被删/归档清理）→ 删该版本全部日志产物；
  * ③ 空目录收尾：脚本下日志全删后移除空 <id> 目录。desired-running.json 不动。
- * 返回 { truncated, removed }；由 index.js 启动时 + 定时调用。 */
-const RUNTIME_LOG_MAX_BYTES = 2 * 1024 * 1024;   // 单文件上限 2MB
-const RUNTIME_LOG_KEEP_BYTES = 512 * 1024;       // 截断后保留尾部 512KB
+ * 返回 { truncated, removed }；由 index.js 启动 + 定时调用。 */
+const RUNTIME_LOG_RETENTION_MS = 3 * 24 * 3600 * 1000;  // 保留最近 3 天（用户口径：2~3 天）
+const RUNTIME_LOG_KEEP_BYTES = 512 * 1024;              // 兜底体积上限，不是主清理依据
+const RUNTIME_LOG_FILE_RE = /^v(\d+)\.(log|sim\.log|sim\.crash\.json)$/;
 
-function truncateTail(file, keepBytes) {
-  const stat = fs.statSync(file);
-  if (stat.size <= keepBytes) return false;
-  const buf = Buffer.alloc(keepBytes);
-  const fd = fs.openSync(file, 'r');
-  try { fs.readSync(fd, buf, 0, keepBytes, stat.size - keepBytes); }
-  finally { fs.closeSync(fd); }
-  let text = buf.toString('utf8');
-  const nl = text.indexOf('\n');
-  if (nl >= 0) text = text.slice(nl + 1);   // 扔掉截断产生的首条残行
+function pruneLogFile(file) {
+  const before = fs.readFileSync(file, 'utf8');
+  const cutoff = Date.now() - RUNTIME_LOG_RETENTION_MS;
+  const kept = [];
+  for (const line of before.split('\n')) {
+    if (!line) continue;
+    let ts = null;
+    try {
+      const entry = JSON.parse(line);
+      if (Number.isFinite(entry && entry.ts)) ts = entry.ts;
+    } catch (e) { /* 非 JSON 行保留，避免误删无法判定时间的内容 */ }
+    if (ts != null && ts < cutoff) continue;   // 仅删可判定为过期的行
+    kept.push(line);
+  }
+  let text = kept.length ? kept.join('\n') + '\n' : '';
+  if (Buffer.byteLength(text) > RUNTIME_LOG_KEEP_BYTES) {
+    /* 安全阀：极端高频写入时只留尾部，且从完整一行开始（与旧实现一致） */
+    const buf = Buffer.from(text);
+    const tail = buf.subarray(buf.length - RUNTIME_LOG_KEEP_BYTES).toString('utf8');
+    const nl = tail.indexOf('\n');
+    text = nl >= 0 ? tail.slice(nl + 1) : tail;
+  }
+  if (text === before) return false;
   fs.writeFileSync(file, text);
   return true;
 }
 
-function cleanupRuntimeLogs() {
+/* orphans=false 时只做超限截断（高频定时器用）；孤儿扫描留给低频（周级）兜底定时器。
+ * 主路径 publish / removeVersion 已同步删日志，孤儿扫描不是热路径。 */
+function cleanupRuntimeLogs({ orphans = true } = {}) {
   const runtimeDir = path.join(DATA, 'runtime');
   const out = { truncated: 0, removed: 0 };
   let entries = [];
@@ -628,20 +689,25 @@ function cleanupRuntimeLogs() {
     let files = [];
     try { files = fs.readdirSync(dir); } catch (e) { continue; }
     for (const f of files) {
-      const m = /^v(\d+)\.log$/.exec(f);
+      const m = RUNTIME_LOG_FILE_RE.exec(f);
       if (!m) continue;
       const file = path.join(dir, f);
-      const versionAlive = fs.existsSync(path.join(SCRIPTS_DIR, ent.name, 'v' + m[1]));
-      if (!versionAlive) {
-        try { fs.unlinkSync(file); out.removed += 1; } catch (e) {}
-        continue;
+      if (orphans) {
+        const versionAlive = fs.existsSync(path.join(SCRIPTS_DIR, ent.name, 'v' + m[1]));
+        if (!versionAlive) {
+          try { fs.unlinkSync(file); out.removed += 1; } catch (e) {}
+          continue;
+        }
       }
-      try { if (truncateTail(file, RUNTIME_LOG_KEEP_BYTES)) out.truncated += 1; } catch (e) {}
+      if (m[2] === 'sim.crash.json') continue;       // 单份小 JSON，不是追加日志，不做行级清理
+      try { if (pruneLogFile(file)) out.truncated += 1; } catch (e) {}
     }
-    try {
-      const rest = fs.readdirSync(dir);
-      if (rest.length === 0) fs.rmdirSync(dir);
-    } catch (e) {}
+    if (orphans) {
+      try {
+        const rest = fs.readdirSync(dir);
+        if (rest.length === 0) fs.rmdirSync(dir);
+      } catch (e) {}
+    }
   }
   return out;
 }
@@ -653,7 +719,7 @@ function getMeta(id, version) {
 
 module.exports = {
   safeId, newScriptId, validateFlow, kindOf,
-  list, listVersions, get, submit, publish, rollback, removeVersion, removeScript, getMeta,
+  list, listVersions, get, submit, publish, copyToShadow, removeVersion, removeScript, getMeta,
   channelOf, normalizeChannels, versionOfChannel, detailedVersions,
   readLogs, readSimLogs, readLogPage, appendLog, clearSimLog, appendSimLog, simLogFile, simCrashFile, readSimCrash, clearSimCrash, cleanupRuntimeLogs,
   writeFixture, readFixture, listFixtures,

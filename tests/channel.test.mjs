@@ -104,19 +104,6 @@ test('归档分级：曾上线的归档标 published，被新影子挤掉的标 
   assert.equal(byV.get(3).mutable, false, '正式版不可改');
 });
 
-test('回滚：读历史版本原文提交为新影子版本，通道不变、不自动上线', () => {
-  submit('bot9', { script: 'ctx.log("info","orig");' });
-  store.publish('bot9');                      // v1 正式（原文）
-  submit('bot9', { script: 'ctx.log("info","changed");' }); // v2 影子
-  store.publish('bot9', 2);                   // v2 正式，v1 归档
-  const rb = store.rollback('bot9', 1);
-  assert.equal(rb.version, 3, '回滚也是新版本号，版本号只增');
-  assert.equal(rb.meta.channel, 'shadow', '回滚产物是影子，需显式发布');
-  assert.equal(store.get('bot9', 3).script, store.get('bot9', 1).script, '内容与历史原文一致');
-  assert.match(rb.meta.description, /回滚自 v1/);
-  assert.throws(() => store.rollback('bot9', 3), /回滚源是当前影子版本/);
-});
-
 test('老数据迁移：多个无 channel 的影子版本只保留最新为 shadow，其余归档', () => {
   // 手工造两个老版本 meta（无 channel，dryRun=true）
   const dir1 = path.join(tmpRoot, 'scripts', 'legacy', 'v1');

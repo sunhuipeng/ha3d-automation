@@ -400,7 +400,7 @@ grep -rn "nowSod\|ctx.after" skill/.cache --include=script.js | head -20   # 时
 9. **断线保守分支**：用 `ctx.invalid(v)` 统一判无效（`null`/`''`/`unavailable`/`unknown`/`none`/`NaN`，见 `ctx-api.md`），不要再各自抄 `INVALID` 数组。数字值直接 `await ctx.ha.num(eid, fallback)`——传 `null` 表示读不到就跳过、传安全数值表示读不到继续；**别用 `ctx.num`（非数字一律吞成 0）表达"读不到"**。`ctx.ha.state` 原样返回字符串，由脚本自己判有效性。判据读到无效值时按业务选保守策略（跳过 / 保持上次事实 / 写安全值），不能拿无效值推进计时或触发动作。
 10. **禁用清单**：`require`/`import`/`process`/`fetch`/`eval`/`fs.*`/`.constructor` 等——完整清单见 `references/ctx-api.md` §0.1，提交时 AST 校验会拦。
 11. `scriptId`：`/^[a-z0-9_-]+$/i`，业务语义命名；`nodeId` 用 `n_xxx`。
-12. **版本模型**：影子 = 可反复修改的工作副本（重新提交**原地覆盖**，版本号不变、revision+1）；正式版 = 内容不可变；归档 = 历史（分曾上线 / 试错废弃）。**正式与影子可各运行一个实例并行（互不影响：影子设备写只记日志、上下文写影子桶；正式写正式桶）；发布后收敛为只剩一个正式实例**。改正式内容只能提交新影子再发布，回滚走 `automation_rollback`（也产生新影子版本）。版本号只增不减。
+12. **版本模型**：影子 = 可反复修改的工作副本（重新提交**原地覆盖**，版本号不变、revision+1；源码面板可解锁编辑，运行中灰置、停止/暂停才可解锁）；正式版 = 内容不可变；归档 = 历史（分曾上线 / 试错废弃）。**正式与影子可各运行一个实例并行（互不影响：影子设备写只记日志、上下文写影子桶；正式写正式桶）；发布后收敛为只剩一个正式实例**。改正式内容只能提交新影子再发布。没有影子时，可用 `automation_copy_to_shadow` 从任意正式/归档版本复制出一份新影子（版本号+1，有影子时拒绝）。版本号只增不减。
 13. **依赖其他脚本**：不写配置式 `dependsOn`。脚本开头用 `await ctx.task.require('depId', { timeout })` 等依赖的**正式实例**就绪；**订阅类状态监控已删除**（`ctx.task.watch` 不存在），依赖健康统一走 `ctx.global.watch` 写者折叠通道（`info.type='writerState'`，`{debounceMs}` 防抖内建；第三参 `defaultValue` **必填**，值/函数/`null`）。**框架维护订阅级兜底状态机，业务层只消费回调的 `value`、不再自己写 `forcedByDep` 粘性判断**：失效确认 → 送兜底值（`usingDefault=true`）；依赖恢复但未写真值 → **继续送兜底值、不绕过兜底**；写者写入真值（含启动基线同值 set）→ 送真值 + `info.defaultCleared=true` 作废兜底；再次失效 → 再次兜底。回放不进也不清兜底。读侧不隔离——影子实例在跑不算就绪，接口返回 `mode` 恒为 `production`。全局上下文同样读不隔离（`ctx.global.get/watch` 统一读 `production`）、写仍隔离（`ctx.global.set` 按调用者模式落桶）。依赖不健康时由脚本自己的判据短路写操作。一次只维护一个脚本，发布后其他脚本自然读到值。接口细节见 `references/ctx-api.md` §1.3。
 14. **运行时拓扑是观测出来的，不是写出来的**：平台自动在 executor 真实拦截点记录脚本读/订阅的实体（`getState`/`subscribe`）、调用的 HA 服务（`callService`）、读取/订阅的上下文（`contextGet` / `contextSubscribe`）、写入的上下文（`contextSet`），按 `scriptId + 通道 + 版本` 分组存**纯内存**（不落盘，服务重启后从零重新观测，运行中脚本恢复实例时会秒级重建），换版本自动重置，前端详情页展示。**脚本里不要写任何拓扑声明字段/接口**——不手写依赖清单，不从上下文读拓扑。数据只在脚本真实跑过后逐步完整，未触发的分支不会出现；影子模式下 `ctx.write` 在脚本层被拦、动作函数不执行，所以"修改实体"观测不到是预期，读实体、上下文读取与写入照常记录。要查拓扑用 `GET /api/script/:id/topology`，不要静态猜。
 15. **状态存哪里按消费者分层，不按重要性**：跨脚本共享（别的脚本要读/写）的事实/裁决结果 → `ctx.global`；只有本脚本读但重启后要恢复的 → `ctx.local`（**可配 `ctx.local.watch(key, cb)` 做脚本内闭环的状态驱动重评，默认回放、同值不触发、无写者章/防抖**；本脚本写、本脚本读、要跨重启的状态优先用它，别手写"set 完再手动调一次评估"）；只有本脚本读、重启可重算的纯过程变化 → **脚本内普通变量或 `ctx.ref`**（计时起点、`expected` 表、事件驱动的状态翻转等，不要为了"持久化"滥用上下文）；人要改/人要看的配置 → HA `input_*` 实体，**不进上下文**。影子写入隔离、global 读取统一读正式桶，别依赖"影子写后自己读回"（local 读的是自己的 shadow 桶）。详细判据与例子见 `references/ctx-api.md` §1.1 先选存储层与 §1.6 watch 家族对比表。
@@ -432,6 +432,7 @@ node skill/tools/submit.cjs <scriptId> "<脚本名>" <脚本源文件路径> <fl
 - **脚本名（name）必须贴切**：每次提交都要传一个描述业务用途的中文名（如「空调运行关门预警」「厨房电器状态播报」），**严禁用唯一 id（如 s3acdoor）充当名字**——id 只作标识，用户在前端看到的是 name；
 - **name 可随迭代演进**：脚本职责变化时同步更新 name，让它始终概括当前功能（改名走正常提交即可，不算破坏不可变）；不传 name 会继承上一版的值，若上一版已是 id 则永远错下去；
 - **影子是工作副本，可反复修改**：已有影子时重新提交 = **原地覆盖**（版本号不变、revision+1），不会新增版本号；只有想另起候选版（如分支试验）才加 `--new-version`；
+- **改脚本前必须确认缓存最新（硬规则）**：影子可能被用户在管理页「解锁编辑」手改过。凡是**大修改**、或距上次同步缓存已隔**较长时间**的提交，必须先用 `automation_get_script_status` 读线上最新 script 正文与 `meta.sha256`（或增量跑一次 `sync-cache.cjs`）核对本地缓存，再基于最新内容做修改；提交时把读到的 `meta.sha256` 作为 `baseSha256` 带上（乐观锁）。服务端发现影子 sha256 与声明不符会**拒绝提交**并提示重新拉取——此时必须重新读取最新内容、把已有改动合并进新版，严禁直接重提交旧缓存内容；
 - **宿主覆盖（可选）**：个别脚本需要单独指定执行宿主时加 `--host-mode=fork|inprocess|worker`（等价 MCP 参数 `hostMode`）。典型场景：全局 `inprocess` 下把高频计算的重脚本覆盖为 `fork` 独享子进程。跟随版本持久化、后续迭代自动继承；不传则按默认策略选宿主（2026-11-26 热池改造：正式一次性动作/场景自动走热池会话，常驻自动化跟随全局 `EXECUTION_MODE`）。影子恒为专属 worker（每次新建、用完即毁），此参数只影响发布后的正式实例；
 - **业务种类（`--kind=automation|script|scene`）**：业务种类同时决定运行模型——`automation`=常驻自动化（默认，常驻运行、由 start 管理、无一次性看门狗）；`script`/`scene`=一次性动作（跑完即退、有看门狗、供 Home 面板或自动化脚本按次触发）。与宿主模式同策略：不传则继承上一版，全新脚本默认 `automation`。等价 MCP 参数 `kind`。一次性脚本正文直接顺序执行动作、自然结束，**不要写 `ctx.keepAlive()`**；
 - **图标（`--icon <icon.svg>`）**：**新脚本首次提交必须提供**（后续迭代不传则自动继承上一版）。**统一使用 MDI 图标库（https://pictogrammers.com/library/mdi/），不手绘**——Home 平台前端已接入 MDI，两边用同一套图标天然一致。用 `skill/tools/mdi-icon.cjs` 完成选名/验证/取图：`search <关键词>` 按词搜名（全量清单来自 jsdelivr，按版本缓存于 `.cache`，数量随 MDI 版本变化，勿硬记）→ `check <名称>…` 验证存在（**提交前必做**，猜错的 slug 如 `lightning` 会 MISS，正确名是 `flash`）→ `get <名称> > icons/<scriptId>.svg` 取图并自动补 `fill="currentColor"`（必做适配，否则暗色主题不可见）→ `--icon` 传入（MCP 等价参数 `icon`，值是 SVG 源码字符串）。细则见 `references/file-specs.md` §icon；服务端做安全校验（拒绝 script/事件属性/外链引用）；
@@ -572,7 +573,7 @@ node skill/tools/sync-cache.cjs --force
 
 - 发布 = 影子转正式（同版本号），旧正式自动归档；**正式版内容不可变**；
 - 若另一版本正在运行，服务端**自动切换实例**：停旧 → 以影子身份启动新 → 热切为真实下发；新版本起不来会自动回退旧版本（返回体 `switchedFrom` 会标注）——不需要也不应该再手动 start/stop；
-- 回滚：线上出问题时用 `automation_rollback {"scriptId","fromVersion","confirmed":true}` 读历史版本文档 → 提交为**新影子版本**（版本号继续递增、不自动上线）→ 重新走影子验证 → publish。
+- 复制为影子：没有影子时，用 `automation_copy_to_shadow {"scriptId","fromVersion","confirmed":true}` 从任意正式/归档版本复制出一份新影子（版本号+1、不自动上线/启动）；fromVersion 可任选一个归档版本，不限于当前正式版。有影子时该工具直接拒绝（影子可直接原地改：源码面板解锁编辑或 `automation_submit_script`）。
 
 正式版会**真实控制设备**。发布后再拉一次日志确认 `[真实写操作]` 符合预期，并建议用户在 HA 前端核对设备实际状态。
 

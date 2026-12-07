@@ -205,14 +205,34 @@ export const useScriptStore = defineStore('scripts', {
       }
       return r;
     },
-    /* 回滚：把历史版本内容提交为新版本（影子），不自动发布 */
-    async rollback(id, fromVersion) {
-      const r = await fetch(`/api/script/${id}/rollback`, {
+    /* 复制为影子：仅无影子时可从任意正式/归档版本复制出新影子（版本号+1），不自动发布 */
+    async copyToShadow(id, fromVersion) {
+      const r = await fetch(`/api/script/${id}/copy-to-shadow`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ fromVersion }),
       }).then((x) => x.json()).then(unwrap);
       await this.load();
       await this.loadVersions(id);
       await this.open(id, r.version);
+      return r;
+    },
+    /* 影子源码保存（源码面板解锁编辑）：只改 script.js，flow 原样保留。
+     * 影子原地覆盖（版本号不变、revision+1），运行中的影子实例会被服务端先停止。
+     * baseSha256 乐观锁：带打开详情时的 meta.sha256，影子被其他途径改过即拒绝，防双编辑冲突。
+     * 静默更新：不整页 open() 重拉详情（会引发全页重渲染与滚动跳变）——
+     * 原位替换正文与 meta 关键字段，列表/版本条后台静默刷新。 */
+    async saveShadow(id, script) {
+      const r = await fetch(`/api/script/${id}/save-shadow`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ script, baseSha256: this.current?.meta?.sha256 || undefined }),
+      }).then((x) => x.json()).then(unwrap);
+      if (this.current && this.current.id === id && this.current.version === r.version) {
+        this.current.script = script;
+        if (this.current.meta) {
+          if (r.sha256) this.current.meta.sha256 = r.sha256;
+          if (r.revision != null) this.current.meta.revision = r.revision;
+        }
+      }
+      await Promise.all([this.load(), this.loadVersions(id)]);
       return r;
     },
     /* 当前打开版本是否有实例：runningVersions 是唯一真相源。

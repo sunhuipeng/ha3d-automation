@@ -64,12 +64,12 @@ node skill/tools/mcp-call.cjs automation_get_logs '{"scriptId":"s2countd"}'
 
 | 工具 | 参数 | 说明 |
 |---|---|---|
-| `automation_submit_script` | `script`（源码，AST 校验）、`flow`、`confirmed:true`、`scriptId?`（新建可不传，服务端生成）、`name?`（**新建必须传贴切中文业务名，严禁用 id 充当名字**；迭代可省略，自动继承上一版）、`icon?`（**新脚本首次提交必须提供**：完整 `<svg>` 源码字符串 ≤8KB，viewBox 0 0 64 64、`stroke="currentColor"`；后续迭代自动继承，规范见 `references/file-specs.md` §icon）、`description?`、`kind?`（automation=常驻（默认）/ script=一次性动作 / scene=场景；运行模型由此派生）、`channel?`（默认 shadow，一般不要直接建 production）、`newVersion?`（强制另开版本号）、`hostMode?`（脚本级宿主覆盖：fork/inprocess/worker 三值对称，跟随版本持久化、迭代自动继承；未设置走默认策略——正式一次性走热池会话、常驻跟随全局 EXECUTION_MODE。影子恒为专属 worker 不受影响）、`runnerTimeoutMs?`（脚本级运行超时覆盖，一次性脚本含长延时时用）、`restartable?`（可重入触发：重复 trigger/ctx.call 时停旧启新） | 提交脚本。**影子可原地反复修改**：已有影子时默认覆盖（版本号不变、revision+1，返回 `overwritten:true`）；改运行中的影子会先自动停止。正式/归档内容不可改 |
+| `automation_submit_script` | `script`（源码，AST 校验）、`flow`、`confirmed:true`、`scriptId?`（新建可不传，服务端生成）、`name?`（**新建必须传贴切中文业务名，严禁用 id 充当名字**；迭代可省略，自动继承上一版）、`icon?`（**新脚本首次提交必须提供**：完整 `<svg>` 源码字符串 ≤8KB，viewBox 0 0 64 64、`stroke="currentColor"`；后续迭代自动继承，规范见 `references/file-specs.md` §icon）、`description?`、`kind?`（automation=常驻（默认）/ script=一次性动作 / scene=场景；运行模型由此派生）、`channel?`（默认 shadow，一般不要直接建 production）、`newVersion?`（强制另开版本号）、`hostMode?`（脚本级宿主覆盖：fork/inprocess/worker 三值对称，跟随版本持久化、迭代自动继承；未设置走默认策略——正式一次性走热池会话、常驻跟随全局 EXECUTION_MODE。影子恒为专属 worker 不受影响）、`runnerTimeoutMs?`（脚本级运行超时覆盖，一次性脚本含长延时时用）、`restartable?`（可重入触发：重复 trigger/ctx.call 时停旧启新）、`baseSha256?`（**大修改必带**的乐观锁：先 `get_script_status` 读最新 `meta.sha256` 原样带上；影子已被管理页解锁编辑/其他会话改过时提交被拒，须重新拉取最新内容合并后再交） | 提交脚本。**影子可原地反复修改**：已有影子时默认覆盖（版本号不变、revision+1，返回 `overwritten:true`）；改运行中的影子会先自动停止。正式/归档内容不可改。改脚本前（尤其隔了较长时间未同步缓存时）先确认缓存最新：读线上正文/sha256 或增量 sync-cache |
 | `automation_start_script` | `scriptId`、`version?`、`confirmed:true` | 启动指定版本；槽位规则：同一脚本最多 1 正式 + 1 影子并行，同槽位已占用报错 |
 | `automation_stop_script` | `scriptId`、`version?`、`confirmed:true` | 停止实例；version 省略 = 停全部（正式+影子），给 version 只停该版本 |
 | `automation_trigger_script` | `scriptId`、`channel?`（production=正式，默认，真实下发 / shadow=影子，写不下发，验证用）、`confirmed:true` | **按次触发一次性脚本/场景**（kind=script/scene）：起独立实例跑顶层代码，跑完自动清理。只返回启动回执——不等跑完、无返回值，结果用 `automation_get_logs` / `automation_get_script_status` 确认。常驻自动化不能按次触发（用 start）；运行中未设 restartable 会报 busy |
 | `automation_publish_script` | `scriptId`、`version?`（省略取当前影子版）、`autoSwitch?`（默认 true）、`confirmed:true` | 影子 → 正式（同版本号）：旧正式版自动归档，新正式版**真实下发**。若运行的是另一版本，自动切换实例（停旧→影子启动新→热切正式；起不来回退旧版），返回 `switchedFrom`；`autoSwitch:false` 则严格报错 |
-| `automation_rollback` | `scriptId`、`fromVersion`（历史版本号）、`confirmed:true` | 回滚：读历史版本（正式/归档）原文 → 提交为**新影子版本**（版本号继续递增，description 标"回滚自 vN"）。**不自动上线**，仍要走影子验证 → publish |
+| `automation_copy_to_shadow` | `scriptId`、`fromVersion`（任意正式/归档版本号）、`confirmed:true` | 复制为影子：**仅当脚本没有影子时**可用，从任意正式/归档版本复制出一份新影子（版本号+1，原文一致，description 标"复制自 vN"）。fromVersion 可任选一个归档版本，不限当前正式版。有影子时直接拒绝（影子本就可原地改）。**不自动上线、不自动启动** |
 | `automation_delete_version` | `scriptId`、`version`、`confirmed:true` | 只能删**归档版本**；正式版不可删（先发布新版本使其归档）、影子是工作副本不可删（直接覆盖修改）、运行中需先 stop |
 | `automation_call_service` | `domain`、`service`、`data?`、`confirmed:true` | 直接调 HA 服务。**默认关闭**（`allowMcpCallService=false`），且经动作互斥锁（同 entity+service+entityId 冲突报错） |
 
@@ -99,7 +99,7 @@ HTTP 等价：`POST /api/script/:id/verify-mode`（body `{mode,startAt,seed}`）
 
 | 工具 | 参数 | 说明 |
 |---|---|---|
-| `automation_select_script` | `scriptId`、`version?` | 切换前端面板选中项：左侧列表选中并打开该脚本详情（可指定版本）。提交/启停/发布后调用，把用户视线带到目标脚本。**提交与回滚本身会自动让前端重拉该脚本内容**（`refresh what:'script'`），本工具用于显式切换 |
+| `automation_select_script` | `scriptId`、`version?` | 切换前端面板选中项：左侧列表选中并打开该脚本详情（可指定版本）。提交/启停/发布后调用，把用户视线带到目标脚本。**提交与复制本身会自动让前端重拉该脚本内容**（`refresh what:'script'`），本工具用于显式切换 |
 | `automation_refresh_panel` | `what?`（scripts/script/versions/logs/all，默认 all） | 让前端重新拉取最新数据并刷新展示：scripts=左侧列表；script=当前打开脚本正文/流程图；versions=版本条；logs=日志；all=全部。只广播不写数据，无需 confirmed |
 
 ---
@@ -126,7 +126,7 @@ start_script → get_logs              # 影子验证（写操作只记 [影子�
 publish_script                       # 用户确认后发布正式；运行中实例自动切换
 get_logs                             # 正式验证（[真实写操作] 符合预期）
 guard_status                         # 核对引用实体与运行健康
-（线上异常）rollback → start → get_logs → publish   # 回滚也是影子验证后发布
+（无影子想基于旧版重做）copy_to_shadow → start → get_logs → publish   # 复制出影子验证后发布
 ```
 
 ## 典型调用序列（影子仿真验证 + 回归）

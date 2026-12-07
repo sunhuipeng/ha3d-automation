@@ -283,31 +283,23 @@ html[data-theme="dark"] .publish-btn { background: linear-gradient(135deg, #1d9e
 .diff-body { max-height: min(84vh, 900px); overflow: auto; background: var(--code-bg); }
 .diff-empty { padding: 30px 16px; text-align: center; color: var(--muted); }
 .diff-empty.err { color: var(--err-fg); }
-/* 并排双栏（VSCode 风格）：同一行内左右各占一列，单滚动容器同步滚动 */
-.side-head { display: grid; grid-template-columns: 42px minmax(0, 1fr) 42px minmax(0, 1fr); position: sticky; top: 0; z-index: 1; border-bottom: 1px solid var(--line); font: 12px/1.7 Consolas, Menlo, monospace; }
-.side-head .sno { background: var(--vsc-chrome); border-right: 1px solid var(--vsc-line); }
-.side-head .scol { padding: 2px 8px; font-weight: 600; color: var(--text); background: var(--surface2); }
-.side-head .scol.old { color: var(--red); }
-.side-head .scol.new { color: var(--green); }
-.side-row { display: grid; grid-template-columns: 42px minmax(0, 1fr) 42px minmax(0, 1fr); font: 12px/1.55 Consolas, Menlo, monospace; border-bottom: 1px solid var(--vsc-line); }
-.side-row .sno { padding: 1px 5px; text-align: right; color: var(--muted); background: var(--vsc-chrome); border-right: 1px solid var(--vsc-line); user-select: none; }
-.side-row .scode { display: block; padding: 1px 8px; white-space: pre-wrap; word-break: break-all; color: var(--vsc-text); border-right: 1px solid var(--line); }
-.side-row .scode.empty { background: repeating-linear-gradient(-45deg, transparent, transparent 5px, rgba(120, 120, 120, .06) 5px, rgba(120, 120, 120, .06) 10px); }
-.side-row.change > .scode:first-of-type { background-color: rgba(214, 69, 69, .13); }
-.side-row.change > .scode:last-of-type { background-color: rgba(15, 157, 110, .13); }
-.side-row.del > .scode:first-of-type { background-color: rgba(214, 69, 69, .13); }
-.side-row.add > .scode:last-of-type { background-color: rgba(15, 157, 110, .13); }
-html[data-theme="dark"] .side-row.change > .scode:first-of-type,
-html[data-theme="dark"] .side-row.del > .scode:first-of-type { background-color: rgba(226, 75, 74, .16); }
-html[data-theme="dark"] .side-row.change > .scode:last-of-type,
-html[data-theme="dark"] .side-row.add > .scode:last-of-type { background-color: rgba(29, 158, 117, .16); }
-.side-row .chg { border-radius: 2px; }
-.side-row.change > .scode:first-of-type .chg { background: rgba(214, 69, 69, .35); }
-.side-row.change > .scode:last-of-type .chg { background: rgba(15, 157, 110, .35); }
-html[data-theme="dark"] .side-row.change > .scode:first-of-type .chg { background: rgba(226, 75, 74, .45); }
-html[data-theme="dark"] .side-row.change > .scode:last-of-type .chg { background: rgba(29, 158, 117, .45); }
-.side-row.gap { grid-template-columns: 42px minmax(0, 1fr) 42px minmax(0, 1fr); }
-.side-row.gap .scode { overflow: hidden; color: var(--muted); font-style: italic; background: var(--surface2); }
+/* CodeMirror merge diff（@codemirror/merge）：配色跟随应用主题。
+ * 组件自带默认配色按 prefers-color-scheme 判暗色，与本应用 data-theme 不联动，
+ * 因此这里用 !important 覆盖关键类（左删红 / 右增绿，词级高亮更深一档）。 */
+.cm-merge-host .cm-editor { background: transparent; }
+.cm-merge-host .cm-deletedChunk, .cm-merge-host .cm-deletedLine { background: rgba(214, 69, 69, .10) !important; }
+.cm-merge-host .cm-changedLine, .cm-merge-host .cm-insertedLine, .cm-merge-host .cm-inlineChangedLine { background: rgba(15, 157, 110, .10) !important; }
+.cm-merge-host .cm-deletedText { background: rgba(214, 69, 69, .32) !important; border-radius: 2px; }
+.cm-merge-host .cm-changedText { background: rgba(15, 157, 110, .32) !important; border-radius: 2px; }
+html[data-theme="dark"] .cm-merge-host .cm-deletedChunk,
+html[data-theme="dark"] .cm-merge-host .cm-deletedLine { background: rgba(226, 75, 74, .14) !important; }
+html[data-theme="dark"] .cm-merge-host .cm-changedLine,
+html[data-theme="dark"] .cm-merge-host .cm-insertedLine,
+html[data-theme="dark"] .cm-merge-host .cm-inlineChangedLine { background: rgba(29, 158, 117, .14) !important; }
+html[data-theme="dark"] .cm-merge-host .cm-deletedText { background: rgba(226, 75, 74, .42) !important; }
+html[data-theme="dark"] .cm-merge-host .cm-changedText { background: rgba(29, 158, 117, .42) !important; }
+.cm-merge-host .cm-collapsedLines { color: var(--muted); font-style: italic; text-align: center; background: var(--surface2); border-top: 1px solid var(--vsc-line); border-bottom: 1px solid var(--vsc-line); }
+.cm-merge-host .cm-changeGutter .cm-changedLineGutter, .cm-merge-host .cm-changeGutter .cm-deletedLineGutter { color: var(--accent); }
 /* 版本管理条 */
 .version-bar { display: flex; align-items: flex-start; gap: 12px; padding: 10px 12px; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; margin-bottom: 12px; }
 .vb-title { color: var(--muted); font-size: 12px; padding-top: 6px; flex-shrink: 0; }
@@ -328,13 +320,14 @@ html[data-theme="dark"] .side-row.change > .scode:last-of-type .chg { background
 .vb-del { width: 18px; height: 18px; line-height: 1; padding: 0; border: none; background: transparent; color: var(--muted); border-radius: 4px; font-size: 15px; }
 .vb-del:hover:not(:disabled) { background: var(--err-bg); color: var(--red); }
 .vb-del:disabled { opacity: .3; cursor: not-allowed; }
-/* 版本条上的附加标记：改版次数 / 曾上线 / 运行中 / 回滚入口 */
+/* 版本条上的附加标记：改版次数 / 曾上线 / 运行中 */
 .vb-tag { font-size: 10px; padding: 1px 5px; border-radius: 3px; background: var(--badge-bg); color: var(--muted); white-space: nowrap; }
 .vb-tag.live { background: var(--err-bg); color: var(--err-fg); }
 .vb-tag.run { background: var(--green-bg, rgba(34,160,80,.12)); color: var(--green); }
-.vb-rb { width: 18px; height: 18px; line-height: 1; padding: 0; border: none; background: transparent; color: var(--muted); border-radius: 4px; font-size: 12px; }
-.vb-rb:hover:not(:disabled) { background: var(--code-bg); color: var(--accent); }
-.vb-rb:disabled { opacity: .3; cursor: not-allowed; }
+/* 复制为影子入口（仅无影子时显示在正式/归档版本条上） */
+.vb-cp { width: 18px; height: 18px; line-height: 1; padding: 0; border: none; background: transparent; color: var(--muted); border-radius: 4px; font-size: 13px; }
+.vb-cp:hover:not(:disabled) { background: var(--code-bg); color: var(--accent); }
+.vb-cp:disabled { opacity: .3; cursor: not-allowed; }
 .mode-note { font-size: 12px; padding: 7px 11px; border-radius: 6px; margin-bottom: 12px; }
 .mode-note.shadow { background: var(--code-bg); color: var(--muted); border: 1px solid var(--line); }
 .mode-note.live { background: var(--err-bg); color: var(--err-fg); border: 1px solid var(--err-fg); }
@@ -384,6 +377,18 @@ html[data-theme="dark"] .side-row.change > .scode:last-of-type .chg { background
 .tok-op { color: var(--vsc-op); }
 .vs-status { display: flex; gap: 16px; padding: 5px 12px; background: var(--vsc-chrome); border-top: 1px solid var(--vsc-line); color: var(--muted); font-size: 10px; }
 .vs-status span:last-child { margin-left: auto; }
+/* 源码面板：影子「解锁编辑」（保存/取消/解锁按钮 + 编辑 textarea + 错误条） */
+.vs-actions { margin-right: 12px; display: inline-flex; align-items: center; gap: 6px; }
+.vs-btn { font-size: 11px; padding: 3px 10px; border: 1px solid var(--line); background: var(--vsc-chrome); color: var(--vsc-text); border-radius: 4px; }
+.vs-btn:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+.vs-btn.primary { border-color: var(--accent); color: var(--accent); }
+.vs-btn:disabled { opacity: .35; cursor: not-allowed; }
+.vs-edit { padding: 8px 12px; }
+/* CodeMirror 编辑容器：只描边定界，内部全高无滚动（高度由 CM 主题 height:auto 撑开） */
+.vs-cm { border: 1px solid var(--vsc-line); border-radius: 4px; background: var(--vsc-bg); overflow: hidden; }
+.vs-cm .cm-editor { background: transparent; }
+.vs-textarea:focus { outline: none; border-color: var(--accent); }
+.vs-err { margin-top: 6px; font-size: 11px; color: var(--err-fg, #d1242f); white-space: pre-wrap; }
 /* 折叠面板统一展开符（运行拓扑 / 脚本源码 / 运行日志共用，避免原生 marker 与文本 ▸ 混用） */
 .panel-chev {
   display: inline-flex; align-items: center; justify-content: center;

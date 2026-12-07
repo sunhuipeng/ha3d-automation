@@ -5,6 +5,7 @@ const express = require('express');
 const { store, executor, connector, hub } = require('../lib/runtime');
 const { computeDiff } = require('../lib/diff');
 const { scriptDetail } = require('../lib/script-detail');
+const { validateScript } = require('../scripts/validate');
 const topology = require('../scripts/topology');
 const context = require('../scripts/context');
 
@@ -125,9 +126,9 @@ module.exports = function scriptRoutes() {
     })),
   }));
 
-  /* 版本 diff：服务端读两份落盘 script.js 计算，前端只渲染。
-   * from/to 为显式版本号；缺省时自动取当前正式 → 当前影子。
-   * 用于右侧“对比变更”按钮（影子与正式并存时展示）。 */
+  /* 版本 diff：服务端读两份落盘 script.js。from/to 为显式版本号；缺省时自动取当前正式 → 当前影子。
+   * added/removed/changed 供头部统计与"无差异"判断；fromScript/toScript 为两版原文，
+   * 供前端 CodeMirror merge（@codemirror/merge 自带 diff 算法，不再消费行配对数据）。 */
   r.get('/script/:id/diff', (req, res) => {
     const from = req.query.from != null ? Number(req.query.from) : store.versionOfChannel(req.params.id, 'production');
     const to = req.query.to != null ? Number(req.query.to) : store.versionOfChannel(req.params.id, 'shadow');
@@ -141,6 +142,8 @@ module.exports = function scriptRoutes() {
       fromChannel: store.channelOf(a.meta),
       toChannel: store.channelOf(b.meta),
       ...result,
+      fromScript: a.script,
+      toScript: b.script,
     });
   });
 
@@ -248,19 +251,45 @@ module.exports = function scriptRoutes() {
     } catch (e) { res.status(400).json({ error: e.message }); }
   });
 
-  /* 回滚：读历史版本（正式/归档）内容 → 作为新版本提交（shadow）。
-   * 刻意不自动发布：回滚同样要走"影子验证 → 显式发布"的门禁。 */
-  r.post('/script/:id/rollback', (req, res) => {
+  /* 复制为影子：仅当没有影子时，才可从任意正式/归档版本复制出一份新影子（版本号+1）。
+   * 有影子时拒绝（影子本就可原地改）；不自动发布、不自动启动。 */
+  r.post('/script/:id/copy-to-shadow', (req, res) => {
     try {
       const from = req.body && req.body.fromVersion ? Number(req.body.fromVersion) : null;
-      if (!from) return res.status(400).json({ error: '缺少 fromVersion（要回滚到的历史版本号）' });
-      const rec = executor.rollback(req.params.id, from);
+      if (!from) return res.status(400).json({ error: '缺少 fromVersion（要复制的正式/归档版本号）' });
+      const rec = executor.copyToShadow(req.params.id, from);
       executor.broadcastRefresh(['scripts', 'script'], { scriptId: rec.id, version: rec.version });
       res.json({
         ok: true, id: rec.id, version: rec.version,
         fromVersion: rec.fromVersion, fromChannel: rec.fromChannel,
         description: rec.meta.description,
       });
+    } catch (e) { res.status(400).json({ error: e.message }); }
+  });
+
+  /* 影子源码保存（源码面板「解锁编辑」入口）：只改 script.js，flow.json 原样保留。
+   * 仅当存在影子版本时可保存（正式/归档内容不可变，与版本模型一致）；
+   * 校验与提交复用 MCP automation_submit_script 同一条管线（validateScript → executor.submitScript）：
+   * 影子原地覆盖（版本号不变、revision+1），运行中的影子实例会先停止。不自动发布、不自动启动。 */
+  r.post('/script/:id/save-shadow', (req, res) => {
+    try {
+      const script = req.body && typeof req.body.script === 'string' ? req.body.script : '';
+      if (!script.trim()) return res.status(400).json({ error: '脚本内容不能为空' });
+      const sid = req.params.id;
+      const shadowV = store.versionOfChannel(sid, 'shadow');
+      if (shadowV == null) return res.status(400).json({ error: '没有影子版本：只有影子可编辑（正式/归档版本内容不可变）' });
+      const src = store.get(sid, shadowV);
+      if (!src) return res.status(400).json({ error: '影子版本不存在：v' + shadowV });
+      const err = validateScript(script);
+      if (err) return res.status(400).json({ error: '脚本静态校验未通过：' + err });
+      /* baseSha256 乐观锁：前端编辑器总是基于详情接口刚读到的内容改，带上打开时的
+       * meta.sha256 即可挡住"打开后影子被其他途径改过"的双编辑冲突。 */
+      const rec = executor.submitScript(sid, {
+        name: src.meta.name, script, flow: src.flow,
+        baseSha256: req.body.baseSha256 != null ? String(req.body.baseSha256) : undefined,
+      });
+      executor.broadcastRefresh(['scripts', 'script'], { scriptId: rec.id, version: rec.version });
+      res.json({ ok: true, id: rec.id, version: rec.version, revision: rec.meta.revision, overwritten: !!rec.overwritten, sha256: rec.meta.sha256 });
     } catch (e) { res.status(400).json({ error: e.message }); }
   });
 
