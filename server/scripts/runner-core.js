@@ -187,7 +187,13 @@ function createCore({ emit, clock }) {
     timers.delete(id);
     return true;
   }
-  const cancelTimer = (id) => unregisterTimer(id, clk.clearTimeout);
+  /* clearer 必须是「把方法包起来的箭头函数」，不能把 clk.clearTimeout 裸传：
+   * VirtualClock.clearTimeout 要读 this._timers，裸调用 this=undefined 直接
+   * TypeError（Cannot read properties of undefined (reading '_timers')）。真实模式
+   * 下 clk 是原生 clearTimeout（不依赖 this），所以 follow 一直无症状，只有仿真崩；
+   * 且崩的位置在 unregisterTimer→clearer 里，脚本侧只能看到被吞成空对象的异常。
+   * 2026-12-09 实证：ctx.cancel 在仿真里必抛，取消定时器全失效（fan-off-zero 用例）。 */
+  const cancelTimer = (id) => unregisterTimer(id, (t) => clk.clearTimeout(t));
 
   /* ---------------- 沙箱构造（S2 运行层加固）----------------
    * 只把 realm 内对象暴露给脚本：vm context 自带 realm 的 Math/Date/JSON/Promise 等内建，
@@ -206,7 +212,12 @@ function createCore({ emit, clock }) {
           return function (...a) { return invoke(hostFn, a); };
         },
         makePromise: function (executor) { return new Promise(function (res, rej) { executor(res, rej); }); },
-        makeError: function (message) { return new Error(message); }
+        makeError: function (message, stack) {
+          const e = new Error(message);
+          /* 跨 realm 转过来的 Error 把原栈带过来，日志里才能指到真正的抛出点 */
+          if (stack) { try { e.stack = String(stack); } catch (x) { /* 栈写不进去不影响 message */ } }
+          return e;
+        }
       };
     }`, context);
     const memo = new WeakMap();
@@ -254,9 +265,18 @@ function createCore({ emit, clock }) {
       }
       if (t !== 'object') return v;
       if (memo.has(v)) return memo.get(v);
-      /* Error 的 message/stack 是非枚举属性，Object.keys 拿不到；转成 realm Error 保留 message */
-      if (v instanceof Error) {
-        const e = tools.makeError(String(v.message || v));
+      /* Error 的 message/stack 是非枚举属性，Object.keys 拿不到；转成 realm Error 保留 message。
+       * 判 Error 不能只靠 instanceof：realm 里创建的 Error 在宿主侧 instanceof 不成立（构造器
+       * 来自另一个 realm），会掉进下面「普通对象」分支——而 message/stack 是非枚举属性，拷贝
+       * 结果是一个空对象，脚本只看到 [object Object]，异常线索全丢（2026-12-09 实证：ctx.cancel
+       * 的 TypeError 就是这样被吞掉的，排查时只能看到「异步回调异常：[object Object]」）。
+       * Object.prototype.toString 走对象的 [[Class]] 标记，跨 realm 仍然返回 [object Error]；
+       * message+stack 双字符串是第三道兜底（某些宿主包装对象不带 Error 原型链）。 */
+      const isErr = v instanceof Error
+        || Object.prototype.toString.call(v) === '[object Error]'
+        || (typeof v.message === 'string' && typeof v.stack === 'string');
+      if (isErr) {
+        const e = tools.makeError(String(v.message || v), v.stack);
         memo.set(v, e);
         return e;
       }
@@ -755,7 +775,8 @@ function createCore({ emit, clock }) {
       const period = Math.max(0, Number(ms) || 0);
       const id = ++timerSeq;
       const t = clk.setInterval(() => {
-        if (ctxRuntime.stopped) { unregisterTimer(id, clk.clearInterval); return; }
+        /* clearer 同样要包箭头：见 cancelTimer 上的注释（裸传丢 this，仿真必崩） */
+        if (ctxRuntime.stopped) { unregisterTimer(id, (x) => clk.clearInterval(x)); return; }
         guardedCall(fn, []);
       }, period);
       timers.set(id, t);
